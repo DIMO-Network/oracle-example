@@ -24,9 +24,7 @@ import (
 	"github.com/volatiletech/sqlboiler/v4/boil"
 	"gotest.tools/v3/assert"
 	"io"
-	"net/http"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -127,51 +125,31 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	app.Get("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", nil), c.GetVerificationStatusForVins)
 
 	s.Run("Get verification status for empty VIN list", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusBadRequest, response.StatusCode)
 	})
 
 	s.Run("Get verification status for comma-separated list of empty VINs", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=,,,",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=,,,", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusBadRequest, response.StatusCode)
 	})
 
 	s.Run("Get verification status for list of empty VINs", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins[]=&vins[]=",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins[]=&vins[]=", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusBadRequest, response.StatusCode)
 	})
 
 	s.Run("Get verification status for list of invalid VINs", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=123,A345",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=123,A345", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusBadRequest, response.StatusCode)
 	})
 
 	s.Run("Get verification status for a single valid, but unknown VIN", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=ABCDEFG1234567811",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=ABCDEFG1234567811", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusOK, response.StatusCode)
 
@@ -194,11 +172,7 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	})
 
 	s.Run("Get verification status for a list of valid, but unknown VINs", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567812",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567812", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusOK, response.StatusCode)
 
@@ -226,11 +200,7 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	})
 
 	s.Run("Fails for duplicates", func() {
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567811",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567811", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusBadRequest, response.StatusCode)
 	})
@@ -243,11 +213,7 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	s.Run("Get verification status for a list of valid VINs, some known, some not", func() {
 		require.NoError(t, dbVin.Insert(s.ctx, s.pdb.DBS().Writer, boil.Infer()))
 
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567812",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=ABCDEFG1234567811,ABCDEFG1234567812", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusOK, response.StatusCode)
 
@@ -280,11 +246,7 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	s.Run("Does not return known VINs when they're not specified", func() {
 		require.NoError(t, dbVin.Insert(s.ctx, s.pdb.DBS().Writer, boil.Infer()))
 
-		req, _ := http.NewRequest(
-			"GET",
-			"/vehicle/verify?vins=ABCDEFG1234567811",
-			strings.NewReader(""),
-		)
+		req := test.BuildRequest("GET", "/vehicle/verify?vins=ABCDEFG1234567811", "")
 		response, _ := app.Test(req)
 		assert.Equal(t, fiber.StatusOK, response.StatusCode)
 

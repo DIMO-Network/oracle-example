@@ -59,7 +59,7 @@ func main() {
 	subcommands.Register(subcommands.CommandsCommand(), "")
 	if len(os.Args) > 1 {
 		// CLI only mode
-		subcommands.Register(&migrateDBCmd{logger: logger, settings: settings, pdb: pdb}, "database")
+		subcommands.Register(&migrateDBCmd{logger: logger, settings: settings}, "database")
 
 		flag.Parse()
 		os.Exit(int(subcommands.Execute(ctx)))
@@ -218,7 +218,8 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 		Queues: map[string]river.QueueConfig{
 			river.QueueDefault: {MaxWorkers: 100},
 		},
-		Workers: workers,
+		Workers:      workers,
+		ErrorHandler: onboarding.NewJobErrorHandler(logger),
 	})
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to create river client")
@@ -241,6 +242,10 @@ func runRiver(ctx context.Context, logger zerolog.Logger, riverClient *river.Cli
 	group.Go(func() error {
 		<-ctx.Done()
 		logger.Debug().Msg("Stopping river client")
+		// Stop waits for running jobs. Don't use StopAndCancel or
+		// Config.SoftStopTimeout here: River puts a job cancelled by a stopping
+		// client back to available without using an attempt, so a mint job
+		// (MaxAttempts: 1) would run a second time.
 		if err := riverClient.Stop(runCtx); err != nil {
 			return fmt.Errorf("failed stop river client: %w", err)
 		}
