@@ -151,8 +151,10 @@ func IsSettled(status int) bool {
 	return status == OnboardingStatusMintSuccess || status == OnboardingStatusBurnSDSuccess || IsFailure(status)
 }
 
+// IsBurnPending reports whether a deletion is in progress: a failed one isn't, and
+// can be submitted again.
 func IsBurnPending(status int) bool {
-	return status > OnboardingStatusDeleteSubmitUnknown && status < OnboardingStatusBurnVehicleSuccess
+	return status > OnboardingStatusDeleteSubmitUnknown && status < OnboardingStatusBurnVehicleSuccess && !IsFailure(status)
 }
 
 func GetVerificationStatus(status int) string {

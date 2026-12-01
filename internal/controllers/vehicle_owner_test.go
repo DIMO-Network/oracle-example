@@ -658,3 +658,21 @@ func (s *VehicleControllerTestSuite) TestVerifyJobsAreUniquePerVIN() {
 	}
 	s.Len(s.queuedJobs(onboarding.VerifyArgs{}.Kind()), 1)
 }
+
+// TestFailedDeleteCanBeSubmittedAgain: a vehicle burn that failed (BurnVehicleFailure)
+// counted as a deletion in progress, so the deletion could never be submitted
+// again.
+func (s *VehicleControllerTestSuite) TestFailedDeleteCanBeSubmittedAgain() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:              ownerTestVIN,
+		OnboardingStatus: onboarding.OnboardingStatusBurnVehicleFailure,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(ownerTestVehicle),
+	})
+	appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletA, 0))
+
+	status, body := s.do(appA, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", ownerTestVIN))
+	s.Require().Equal(fiber.StatusOK, status, body)
+	s.Contains(body, `"status":"Pending"`)
+	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1)
+}
