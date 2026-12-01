@@ -322,15 +322,18 @@ func (w *OnboardingWorker) integrationOrConnectionID() (*big.Int, error) {
 	return id, nil
 }
 
-func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (*dbmodels.Vin, error) {
+func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (_ *dbmodels.Vin, err error) {
 	// make sure we save status update, and once mint has reloaded the record its
 	// token IDs and SD wallet index, even once River has cancelled the job: a mint
-	// it sent must be recorded
+	// it sent must be recorded. A failed save fails the job, unless it failed
+	// already.
 	reloaded := false
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		_ = w.save(saveCtx, record, args, mintColumns(reloaded)...)
+		if saveErr := w.save(saveCtx, record, args, mintColumns(reloaded)...); err == nil {
+			err = saveErr
+		}
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Minting Vehicle with SD")
@@ -432,12 +435,15 @@ func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, recor
 func (w *OnboardingWorker) MintSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (vinRecord *dbmodels.Vin, err error) {
 	// make sure we save status update, and once mint has reloaded the record its
 	// token IDs and SD wallet index, even once River has cancelled the job: a mint
-	// it sent must be recorded
+	// it sent must be recorded. A failed save fails the job, unless it failed
+	// already.
 	reloaded := false
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		_ = w.save(saveCtx, record, args, mintColumns(reloaded)...)
+		if saveErr := w.save(saveCtx, record, args, mintColumns(reloaded)...); err == nil {
+			err = saveErr
+		}
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Minting SD")
@@ -687,11 +693,16 @@ func (w *OnboardingWorker) sdWalletIndex(ctx context.Context, record *dbmodels.V
 	return uint32(index.Int64), nil
 }
 
-func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (*dbmodels.Vin, error) {
+func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (_ *dbmodels.Vin, err error) {
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Connecting to vendor")
 
-	// make sure we save status update
-	defer (func() { _ = w.save(ctx, record, args, dbmodels.VinColumns.OnboardingStatus) })()
+	// make sure we save status update; a failed save fails the job, unless it
+	// failed already
+	defer (func() {
+		if saveErr := w.save(ctx, record, args, dbmodels.VinColumns.OnboardingStatus); err == nil {
+			err = saveErr
+		}
+	})()
 
 	record.OnboardingStatus = OnboardingStatusConnectUnknown
 

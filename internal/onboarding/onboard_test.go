@@ -786,3 +786,37 @@ func TestMintJobDeadAfterHasSlack(t *testing.T) {
 	require.True(t, live)
 	require.Greater(t, WalletIndexCoolDown, MintJobDeadAfter)
 }
+
+// TestMintSaveFailureFailsTheJob: a mint that landed but whose final save failed
+// dropped the save's error and succeeded, with the record still saying its mint
+// was sent. The job fails now; the record says the mint was sent, with its SD
+// wallet index, so mint recovery finds the mint on chain.
+func TestMintSaveFailureFailsTheJob(t *testing.T) {
+	parent := newMintTest(t)
+	refuseStatus(t, parent.pdb, OnboardingStatusMintSuccess)
+
+	testCases := []struct {
+		name           string
+		vin            string
+		vehicleTokenID null.Int64
+	}{
+		{name: "vehicle and SD", vin: "ABCDEFG1234500901"},
+		{name: "SD only", vin: "ABCDEFG1234500902", vehicleTokenID: null.Int64From(189901)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			k := parent.in(t)
+			args := k.insert(tc.vin, tc.vehicleTokenID)
+			chain := newFakeChain()
+			tr := &chainTransactor{chain: chain}
+
+			err := k.work(k.worker(tr, chain), args)
+
+			require.ErrorContains(t, err, "status refused")
+			require.Len(t, tr.sent, 1)
+			record := k.record(tc.vin)
+			require.Equal(t, OnboardingStatusMintPending, record.OnboardingStatus)
+			require.True(t, record.WalletIndex.Valid)
+		})
+	}
+}

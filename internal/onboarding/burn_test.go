@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/DIMO-Network/go-transactions"
@@ -147,19 +149,56 @@ func TestDisconnectSavesItsFailures(t *testing.T) {
 	})
 }
 
-// refuseStatus makes the database refuse to save the status on any record, as a
-// failing save would.
-func refuseStatus(t *testing.T, pdb *db.Store, status int) {
+// refuseStatus makes the database refuse to save any of the statuses on any
+// record, as a failing save would.
+func refuseStatus(t *testing.T, pdb *db.Store, statuses ...int) {
 	t.Helper()
+	refused := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		refused = append(refused, strconv.Itoa(status))
+	}
 	_, err := pdb.DBS().Writer.ExecContext(context.Background(), fmt.Sprintf(`
 		CREATE FUNCTION refuse_status() RETURNS trigger AS $$
 		BEGIN
-			IF NEW.onboarding_status = %d THEN
+			IF NEW.onboarding_status IN (%s) THEN
 				RAISE EXCEPTION 'status refused';
 			END IF;
 			RETURN NEW;
 		END
 		$$ LANGUAGE plpgsql;
-		CREATE TRIGGER refuse_status BEFORE UPDATE ON vins FOR EACH ROW EXECUTE FUNCTION refuse_status();`, status))
+		CREATE TRIGGER refuse_status BEFORE UPDATE ON vins FOR EACH ROW EXECUTE FUNCTION refuse_status();`, strings.Join(refused, ", ")))
 	require.NoError(t, err)
+}
+
+// TestBurnSaveFailureFailsTheJob: a disconnect or delete whose burn landed but
+// whose final save failed dropped the save's error and succeeded: the record
+// stayed short of burned for good, with nothing to say so.
+func TestBurnSaveFailureFailsTheJob(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+	refuseStatus(t, pdb, OnboardingStatusBurnSDSuccess, OnboardingStatusBurnVehicleSuccess)
+
+	t.Run("disconnect", func(t *testing.T) {
+		insertRecord(t, pdb, connectedRecord("ABCDEFG1234560011", 121))
+		w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{}, vendor: &fakeVendor{}}
+
+		err := w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: "ABCDEFG1234560011"}})
+
+		require.ErrorContains(t, err, "status refused")
+		require.Equal(t, OnboardingStatusDisconnectSuccess, findRecord(t, pdb, "ABCDEFG1234560011").OnboardingStatus)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		record := connectedRecord("ABCDEFG1234560012", 122)
+		record.OnboardingStatus = OnboardingStatusBurnSDSuccess
+		record.SyntheticTokenID = null.Int64{}
+		record.WalletIndex = null.Int64{}
+		insertRecord(t, pdb, record)
+		w := &DeleteWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{}, vendor: &fakeVendor{}}
+
+		err := w.Work(ctx, &river.Job[DeleteArgs]{Args: DeleteArgs{VIN: "ABCDEFG1234560012"}})
+
+		require.ErrorContains(t, err, "status refused")
+		require.Equal(t, OnboardingStatusBurnSDSuccess, findRecord(t, pdb, "ABCDEFG1234560012").OnboardingStatus)
+	})
 }

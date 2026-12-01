@@ -115,10 +115,16 @@ func (w *DeleteWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*d
 	return vin, nil
 }
 
-func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodels.Vin, args DeleteArgs) (*dbmodels.Vin, error) {
-	// make sure we save status update (and possible new DD)
+func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodels.Vin, args DeleteArgs) (_ *dbmodels.Vin, err error) {
+	// make sure we save status update, even once River has cancelled the job: a
+	// burn it sent must be recorded. A failed save fails the job, unless it failed
+	// already.
 	defer (func() {
-		_ = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID))
+		saveCtx, cancel := saveContext(ctx)
+		defer cancel()
+		if saveErr := w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID)); err == nil {
+			err = saveErr
+		}
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Burning Vehicle")

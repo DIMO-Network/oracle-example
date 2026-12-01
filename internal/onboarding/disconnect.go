@@ -114,11 +114,16 @@ func (w *DisconnectWorker) GetVinRecord(ctx context.Context, vinToSearch string)
 	return vin, nil
 }
 
-func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (*dbmodels.Vin, error) {
+func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (_ *dbmodels.Vin, err error) {
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Disconnecting from vendor")
 
-	// make sure we save status update (and possible new DD)
-	defer (func() { _ = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)) })()
+	// make sure we save status update; a failed save fails the job, unless it
+	// failed already
+	defer (func() {
+		if saveErr := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)); err == nil {
+			err = saveErr
+		}
+	})()
 
 	record.OnboardingStatus = OnboardingStatusDisconnectUnknown
 
@@ -157,10 +162,16 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 	return record, nil
 }
 
-func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (*dbmodels.Vin, error) {
-	// make sure we save status update (and possible new DD)
+func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (_ *dbmodels.Vin, err error) {
+	// make sure we save status update, even once River has cancelled the job: a
+	// burn it sent must be recorded. A failed save fails the job, unless it failed
+	// already.
 	defer (func() {
-		_ = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex))
+		saveCtx, cancel := saveContext(ctx)
+		defer cancel()
+		if saveErr := w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex)); err == nil {
+			err = saveErr
+		}
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Burning SD")
