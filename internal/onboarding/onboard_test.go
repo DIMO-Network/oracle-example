@@ -777,13 +777,56 @@ func TestTakeoverCancelsAStartedMint(t *testing.T) {
 	})
 }
 
-// TestMintJobDeadAfterHasSlack: a mint job was taken for dead 5 minutes past its
-// timeout, though a mint it sent just before then polls for its receipt for 4
-// minutes, and each of those calls can take up to rpcTimeout. It's 10 minutes now.
-func TestMintJobDeadAfterHasSlack(t *testing.T) {
-	live, err := MintJobLive(context.Background(), runningJob(MintJobTimeout+8*time.Minute), "ABCDEFG1234500001")
-	require.NoError(t, err)
-	require.True(t, live)
+// TestMintJobTakenForDeadMintsOnce: a live mint job can outlast MintJobDeadAfter,
+// polling for the receipt of a mint it sent just before its timeout, and be taken
+// for dead. That's safe, on two guarantees: a job sends no mint once River has
+// cancelled it at its timeout, and a record whose mint may have been sent keeps its
+// SD wallet index, so a later mint finds the late one on chain instead of minting
+// again.
+func TestMintJobTakenForDeadMintsOnce(t *testing.T) {
+	parent := newMintTest(t)
+
+	t.Run("no mint is sent once the job is cancelled at its timeout", func(t *testing.T) {
+		k := parent.in(t)
+		args := k.insert("ABCDEFG1234501201", null.Int64{})
+		chain := newFakeChain()
+		tr := &chainTransactor{chain: chain}
+		w := k.worker(tr, chain)
+
+		// The job waits for the mint lock another mint holds until River cancels it.
+		ctx, cancel := context.WithCancel(k.ctx)
+		w.m.Lock()
+		done := make(chan error, 1)
+		go func() { done <- w.Work(ctx, &river.Job[OnboardingArgs]{Args: args}) }()
+		require.Eventually(t, func() bool {
+			return k.record(args.VIN).OnboardingStatus == OnboardingStatusConnectSuccess
+		}, 5*time.Second, 10*time.Millisecond)
+		cancel()
+		w.m.Unlock()
+
+		require.Error(t, <-done)
+		require.Empty(t, tr.sent)
+	})
+
+	t.Run("a mint that lands after its job was taken for dead is the VIN's only mint", func(t *testing.T) {
+		k := parent.in(t)
+		args := k.insert("ABCDEFG1234501202", null.Int64{})
+		chain := newFakeChain()
+		atSend, sdAddress := k.killAtSend(args, chain, false)
+		require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(MintJobDeadAfter+time.Minute), atSend))
+		recovered := k.record(args.VIN)
+		require.Equal(t, OnboardingStatusMintFailure, recovered.OnboardingStatus)
+		require.Equal(t, atSend.WalletIndex, recovered.WalletIndex, "the SD wallet index is kept")
+
+		// The job's mint lands late; the next mint finds it.
+		_, err := chain.land(sdAddress, nil)
+		require.NoError(t, err)
+		tr := &chainTransactor{chain: chain}
+		require.NoError(t, k.work(k.worker(tr, chain), args))
+		require.Empty(t, tr.sent)
+		k.requireMintedOnce(args.VIN, chain, sdAddress)
+	})
+
 	require.Greater(t, WalletIndexCoolDown, MintJobDeadAfter)
 }
 

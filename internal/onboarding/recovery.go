@@ -30,10 +30,13 @@ const MintJobTimeout = 30 * time.Minute
 // taken for dead. A killed pod leaves its job running, with no error handler and
 // no log, until River's rescuer discards it; the app sets the rescuer to this
 // too, so a dead job stops holding its VIN's mint job slot as recovery settles
-// its record. A live job can't run this long: it sends nothing once past
-// MintJobTimeout, and a mint it sent before then ends within go-zerodev's receipt
-// polling (24 polls 10s apart), each call bounded by rpcTimeout. The 10 minutes
-// past MintJobTimeout are that and slack.
+// its record. A live job can still be running then: a mint it sent just before
+// MintJobTimeout polls for its receipt 24 times, 10s apart, each call taking up
+// to rpcTimeout. Taking it for dead is safe all the same. No job sends a mint once
+// past MintJobTimeout. And a record whose mint may have been sent keeps its SD
+// wallet index, so any later mint of the VIN sends the same SD address, which the
+// registry mints once, and finds a late mint on chain before it sends. The 10
+// minutes past MintJobTimeout cover a receipt that comes back as usual.
 const MintJobDeadAfter = MintJobTimeout + jobDeadSlack
 
 // jobDeadSlack is how long past its timeout a job still marked running is taken
