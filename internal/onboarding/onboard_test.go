@@ -659,3 +659,58 @@ func TestStaleMintJobKeepsTheMint(t *testing.T) {
 		})
 	}
 }
+
+// TestTakeoverCancelsAStartedMint: a mint job checked the onboarding was its
+// owner's only when it started. Another wallet could take the onboarding over in
+// the moments after, and the job then minted the VIN to the first wallet on a
+// record the second one owned. The job now checks again once its mint reloaded
+// the record, and saves nothing, the SD wallet index included, for a record that
+// isn't its owner's.
+func TestTakeoverCancelsAStartedMint(t *testing.T) {
+	k := newMintTest(t)
+	k.settings.EnableVendorConnection = true
+	logger := zerolog.Nop()
+	vs := service.NewVehicleService(k.pdb, &logger)
+
+	t.Run("a takeover while the job connects the VIN", func(t *testing.T) {
+		k := k.in(t)
+		args := k.insert("ABCDEFG1234500601", null.Int64{})
+
+		// Wallet B takes the onboarding over once the job is past its start.
+		vendor := &fakeVendor{onConnect: func() {
+			claimed, err := vs.ClaimVin(k.ctx, k.record(args.VIN), walletB, OnboardingStatusSubmitUnknown)
+			require.NoError(t, err)
+			require.True(t, claimed)
+		}}
+		chain := newFakeChain()
+		tr := &chainTransactor{chain: chain}
+		w := k.worker(tr, chain)
+		w.vendor = vendor
+
+		err := k.work(w, args)
+
+		var cancelled *river.JobCancelError
+		require.ErrorAs(t, err, &cancelled)
+		require.Empty(t, tr.sent, "nothing is minted")
+		record := k.record(args.VIN)
+		require.Equal(t, walletB.Hex(), record.OwnerAddress.String)
+		require.Equal(t, OnboardingStatusSubmitUnknown, record.OnboardingStatus, "the new owner's onboarding is left as it is")
+		require.False(t, record.WalletIndex.Valid)
+		require.False(t, record.VehicleTokenID.Valid)
+	})
+
+	t.Run("an SD wallet index isn't saved for another wallet's onboarding", func(t *testing.T) {
+		k := k.in(t)
+		args := k.insert("ABCDEFG1234500602", null.Int64{})
+		read := k.record(args.VIN)
+		claimed, err := vs.ClaimVin(k.ctx, k.record(args.VIN), walletB, OnboardingStatusSubmitUnknown)
+		require.NoError(t, err)
+		require.True(t, claimed)
+
+		_, err = k.worker(nil, nil).sdWalletIndex(k.ctx, read, args)
+
+		var cancelled *river.JobCancelError
+		require.ErrorAs(t, err, &cancelled)
+		require.False(t, k.record(args.VIN).WalletIndex.Valid)
+	})
+}

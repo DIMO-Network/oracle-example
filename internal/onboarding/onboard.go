@@ -434,7 +434,11 @@ type sendMint func() (vehicleTokenID, sdTokenID *big.Int, err error)
 // say, leaves a record that says nothing was sent. MintRecovery settles both.
 //
 // It reloads the record first, and reports whether it did: until then the record
-// is what the job read when it started, which may be stale.
+// is what the job read when it started, which may be stale. Another wallet may
+// have taken the VIN's onboarding over since: the job is then cancelled, with
+// nothing sent. The record stays the job's until the mint is sent, since only a
+// record with no SD wallet index can be taken over, and marking the mint sent
+// checks the record is still the job's.
 func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, prepare func(sdIndex uint32, sdAddress common.Address) (sendMint, error)) (bool, error) {
 	w.m.Lock()
 	defer w.m.Unlock()
@@ -448,13 +452,16 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 	if record.OnboardingStatus == OnboardingStatusMintSuccess && record.SyntheticTokenID.Valid {
 		return true, nil
 	}
+	if err := checkJobOwner(record, args.Owner); err != nil {
+		return true, err
+	}
 	// River cancels a job at its timeout. This one may have waited that long, and
 	// past it recovery takes the job for dead.
 	if err := ctx.Err(); err != nil {
 		return true, mintNotSent(record, err)
 	}
 
-	sdIndex, err := w.sdWalletIndex(ctx, record)
+	sdIndex, err := w.sdWalletIndex(ctx, record, args)
 	if err != nil {
 		return true, mintNotSent(record, err)
 	}
@@ -481,9 +488,7 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 		return true, mintNotSent(record, err)
 	}
 
-	readStatus := record.OnboardingStatus
 	if err := w.markMintSent(ctx, record, args); err != nil {
-		record.OnboardingStatus = readStatus
 		return true, mintNotSent(record, err)
 	}
 
@@ -521,20 +526,35 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 }
 
 // markMintSent saves the record MintPending, with its SD wallet index, right
-// before its mint is sent. It refuses a record that was minted meanwhile.
+// before its mint is sent. It refuses a record that changed since the mint
+// reloaded it: another wallet took the onboarding over, which cancels the job,
+// another job minted it, or its vehicle or SD wallet index changed. The record is
+// then what the database has, so the job's saves don't undo the change.
 func (w *OnboardingWorker) markMintSent(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) error {
 	err := w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
-		if current.OnboardingStatus == OnboardingStatusMintSuccess {
-			return errors.New("the VIN was minted while its mint was prepared")
+		refused := checkJobOwner(current, args.Owner)
+		switch {
+		case refused != nil:
+		case current.OnboardingStatus == OnboardingStatusMintSuccess:
+			refused = errors.New("the VIN was minted while its mint was prepared")
+		case current.VehicleTokenID != record.VehicleTokenID || current.WalletIndex != record.WalletIndex:
+			refused = errors.New("the VIN's record changed while its mint was prepared")
 		}
-		record.OnboardingStatus = OnboardingStatusMintPending
-		_, err := record.Update(ctx, tx, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.WalletIndex))
+		if refused != nil {
+			*record = *current
+			return refused
+		}
+		_, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(record.Vin)).UpdateAll(ctx, tx, dbmodels.M{
+			dbmodels.VinColumns.OnboardingStatus: OnboardingStatusMintPending,
+			dbmodels.VinColumns.WalletIndex:      record.WalletIndex,
+		})
 		return err
 	})
 	if err != nil {
 		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to mark the mint sent")
 		return fmt.Errorf("failed to mark the mint sent: %w", err)
 	}
+	record.OnboardingStatus = OnboardingStatusMintPending
 	return nil
 }
 
@@ -559,8 +579,9 @@ func afterSendContext(ctx context.Context) (context.Context, context.CancelFunc)
 
 // sdWalletIndex returns the record's SD wallet index, allocating one if the record
 // has none. A new index is saved right away, unless a concurrent job for the VIN
-// saved one first, which this job then uses too.
-func (w *OnboardingWorker) sdWalletIndex(ctx context.Context, record *dbmodels.Vin) (uint32, error) {
+// saved one first, which this job then uses too. It's saved only while the record
+// is the job's: if another wallet took the onboarding over, the job is cancelled.
+func (w *OnboardingWorker) sdWalletIndex(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (uint32, error) {
 	if record.WalletIndex.Valid {
 		return uint32(record.WalletIndex.Int64), nil
 	}
@@ -571,27 +592,24 @@ func (w *OnboardingWorker) sdWalletIndex(ctx context.Context, record *dbmodels.V
 		return 0, err
 	}
 
-	saved, err := dbmodels.Vins(
-		dbmodels.VinWhere.Vin.EQ(record.Vin),
-		dbmodels.VinWhere.WalletIndex.IsNull(),
-	).UpdateAll(ctx, w.dbs.DBS().Writer, dbmodels.M{dbmodels.VinColumns.WalletIndex: int64(next.NextVal)})
+	index := null.Int64From(int64(next.NextVal))
+	err = w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
+		if err := checkJobOwner(current, args.Owner); err != nil {
+			return err
+		}
+		if current.WalletIndex.Valid {
+			index = current.WalletIndex
+			return nil
+		}
+		_, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(record.Vin)).UpdateAll(ctx, tx, dbmodels.M{dbmodels.VinColumns.WalletIndex: index})
+		return err
+	})
 	if err != nil {
 		return 0, fmt.Errorf("failed to save SD wallet index: %w", err)
 	}
-	if saved == 0 {
-		current, err := dbmodels.FindVin(ctx, w.dbs.DBS().Writer, record.Vin)
-		if err != nil {
-			return 0, fmt.Errorf("failed to reload VIN record: %w", err)
-		}
-		if !current.WalletIndex.Valid {
-			return 0, errors.New("failed to save SD wallet index")
-		}
-		record.WalletIndex = current.WalletIndex
-		return uint32(current.WalletIndex.Int64), nil
-	}
 
-	record.WalletIndex = null.Int64From(int64(next.NextVal))
-	return next.NextVal, nil
+	record.WalletIndex = index
+	return uint32(index.Int64), nil
 }
 
 func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (*dbmodels.Vin, error) {
@@ -701,11 +719,16 @@ func mintColumns(reloaded bool) []string {
 	return []string{dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex}
 }
 
-// save saves the record's columns, but never moves a record off MintSuccess: the
-// job may have read the record before another job for the VIN minted it, and
-// saving its status would undo that mint.
+// save saves the record's columns, unless the record is no longer the job's:
+// another wallet took the onboarding over since the job was queued, which cancels
+// the job. It never moves a record off MintSuccess: the job may have read the
+// record before another job for the VIN minted it, and saving its status would
+// undo that mint.
 func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, columns ...string) error {
 	err := w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
+		if err := checkJobOwner(current, args.Owner); err != nil {
+			return err
+		}
 		if slices.Contains(columns, dbmodels.VinColumns.OnboardingStatus) &&
 			current.OnboardingStatus == OnboardingStatusMintSuccess && record.OnboardingStatus != OnboardingStatusMintSuccess {
 			w.logger.Info().Str(logfields.VIN, args.VIN).Int("onboardingStatus", record.OnboardingStatus).
@@ -715,6 +738,11 @@ func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args 
 		_, err := record.Update(ctx, tx, boil.Whitelist(columns...))
 		return err
 	})
+	var cancelled *river.JobCancelError
+	if errors.As(err, &cancelled) {
+		w.logger.Info().Err(err).Str(logfields.VIN, args.VIN).Msg("VIN's onboarding was taken over; left its record as it is.")
+		return err
+	}
 	if err != nil {
 		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
 		return fmt.Errorf("failed to update VIN record: %w", err)
