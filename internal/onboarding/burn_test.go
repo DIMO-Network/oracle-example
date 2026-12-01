@@ -1,0 +1,146 @@
+package onboarding
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"testing"
+
+	"github.com/DIMO-Network/go-transactions"
+	registry "github.com/DIMO-Network/go-transactions/contracts"
+	"github.com/DIMO-Network/go-zerodev"
+	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
+	"github.com/riverqueue/river"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+	"github.com/volatiletech/null/v8"
+	"github.com/volatiletech/sqlboiler/v4/boil"
+)
+
+// errNoBurnResult is the transactions client's answer for a burn whose receipt has
+// no burn event.
+var errNoBurnResult = errors.New("no result found")
+
+// burnTransactor sends burns. Their results can't be read if resultErr is set.
+type burnTransactor struct {
+	resultErr error
+	sent      int
+}
+
+func (b *burnTransactor) SendSignedUserOperation(*zerodev.UserOperation, bool) (*zerodev.UserOperationResult, error) {
+	b.sent++
+	return &zerodev.UserOperationResult{}, nil
+}
+
+func (b *burnTransactor) GetBurnSDByOwnerResult(*zerodev.UserOperationResult) (*transactions.BurnSDByOwnerResult, error) {
+	if b.resultErr != nil {
+		return nil, b.resultErr
+	}
+	return &transactions.BurnSDByOwnerResult{RegistrySyntheticDeviceNodeBurned: registry.RegistrySyntheticDeviceNodeBurned{SyntheticDeviceNode: big.NewInt(1)}}, nil
+}
+
+func (b *burnTransactor) GetBurnVehicleByOwnerResult(*zerodev.UserOperationResult) (*transactions.BurnVehicleByOwnerResult, error) {
+	if b.resultErr != nil {
+		return nil, b.resultErr
+	}
+	return &transactions.BurnVehicleByOwnerResult{RegistryVehicleNodeBurned: registry.RegistryVehicleNodeBurned{VehicleNode: big.NewInt(1)}}, nil
+}
+
+// connectedRecord is a VIN onboarded and connected: its vehicle and SD minted.
+func connectedRecord(vin string, vehicle int64) *dbmodels.Vin {
+	return &dbmodels.Vin{
+		Vin:              vin,
+		OnboardingStatus: OnboardingStatusMintSuccess,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(vehicle),
+		SyntheticTokenID: null.Int64From(vehicle + 1000),
+		WalletIndex:      null.Int64From(vehicle),
+		ConnectionStatus: null.StringFrom("succeeded"),
+	}
+}
+
+// TestBurnWithUnreadableResult: a burn was sent, but its result couldn't be read.
+// The workers unlocked their mutex a second time, a fatal error that took the
+// whole process down; past that, they recorded the burn as succeeded and read the
+// missing result. Now the job fails, and the record keeps what the burn may not
+// have burned, so it can be submitted again.
+func TestBurnWithUnreadableResult(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+
+	t.Run("disconnect", func(t *testing.T) {
+		insertRecord(t, pdb, connectedRecord("ABCDEFG1234560001", 101))
+		w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{resultErr: errNoBurnResult}, vendor: &fakeVendor{}}
+
+		err := w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: "ABCDEFG1234560001"}})
+
+		require.ErrorIs(t, err, errNoBurnResult)
+		record := findRecord(t, pdb, "ABCDEFG1234560001")
+		require.Equal(t, OnboardingStatusBurnSDFailure, record.OnboardingStatus)
+		require.Equal(t, null.Int64From(1101), record.SyntheticTokenID)
+		require.Equal(t, null.Int64From(101), record.WalletIndex)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		record := connectedRecord("ABCDEFG1234560002", 102)
+		record.OnboardingStatus = OnboardingStatusBurnSDSuccess
+		record.SyntheticTokenID = null.Int64{}
+		record.WalletIndex = null.Int64{}
+		insertRecord(t, pdb, record)
+		w := &DeleteWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{resultErr: errNoBurnResult}, vendor: &fakeVendor{}}
+
+		err := w.Work(ctx, &river.Job[DeleteArgs]{Args: DeleteArgs{VIN: "ABCDEFG1234560002"}})
+
+		require.ErrorIs(t, err, errNoBurnResult)
+		record = findRecord(t, pdb, "ABCDEFG1234560002")
+		require.Equal(t, OnboardingStatusBurnVehicleFailure, record.OnboardingStatus)
+		require.Equal(t, null.Int64From(102), record.VehicleTokenID)
+	})
+}
+
+// TestDisconnectSavesItsFailures: the disconnect and delete workers' saves wrote
+// outside the transaction they opened and returned the commit's error instead of
+// the write's, so a failed save went unnoticed: the disconnect went on to burn the
+// SD of a record that still said it was connected. And a disconnect that failed
+// to save marked the record ConnectFailure, which no disconnect is submitted for.
+func TestDisconnectSavesItsFailures(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+
+	// The database refuses to record a disconnection.
+	_, err := pdb.DBS().Writer.ExecContext(ctx, `
+		CREATE FUNCTION refuse_disconnection() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.disconnection_status = 'succeeded' THEN
+				RAISE EXCEPTION 'disconnection refused';
+			END IF;
+			RETURN NEW;
+		END
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER refuse_disconnection BEFORE UPDATE ON vins FOR EACH ROW EXECUTE FUNCTION refuse_disconnection();`)
+	require.NoError(t, err)
+
+	insertRecord(t, pdb, connectedRecord("ABCDEFG1234560003", 103))
+	tr := &burnTransactor{}
+	w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tr, vendor: &fakeVendor{}}
+
+	err = w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: "ABCDEFG1234560003"}})
+
+	require.ErrorContains(t, err, "disconnection refused")
+	require.Zero(t, tr.sent, "the SD isn't burned")
+	record := findRecord(t, pdb, "ABCDEFG1234560003")
+	require.Equal(t, OnboardingStatusDisconnectFailure, record.OnboardingStatus)
+	require.True(t, IsDisconnectFailed(record.OnboardingStatus), "the disconnect can be submitted again")
+	require.Equal(t, null.Int64From(1103), record.SyntheticTokenID)
+
+	t.Run("delete", func(t *testing.T) {
+		// A vehicle another record has already can't be saved.
+		insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234560004", VehicleTokenID: null.Int64From(300)})
+		record := &dbmodels.Vin{Vin: "ABCDEFG1234560005"}
+		require.NoError(t, record.Insert(ctx, pdb.DBS().Writer, boil.Infer()))
+		record.VehicleTokenID = null.Int64From(300)
+
+		w := &DeleteWorker{logger: zerolog.Nop(), dbs: pdb}
+		require.Error(t, w.update(ctx, record, DeleteArgs{VIN: record.Vin}, boil.Whitelist(dbmodels.VinColumns.VehicleTokenID)))
+	})
+}

@@ -2,7 +2,6 @@ package onboarding
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
 	"github.com/DIMO-Network/go-zerodev"
@@ -37,12 +36,18 @@ func (a DeleteArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
+// vehicleBurnTransactor is the part of the transactions client the delete worker uses.
+type vehicleBurnTransactor interface {
+	SendSignedUserOperation(op *zerodev.UserOperation, waitForReceipt bool) (*zerodev.UserOperationResult, error)
+	GetBurnVehicleByOwnerResult(result *zerodev.UserOperationResult) (*transactions.BurnVehicleByOwnerResult, error)
+}
+
 type DeleteWorker struct {
 	settings *config.Settings
 	logger   zerolog.Logger
 	identity service.IdentityAPI
 	dbs      *db.Store
-	tr       *transactions.Client
+	tr       vehicleBurnTransactor
 	ws       service.SDWalletsAPI
 	m        sync.RWMutex
 	vendor   VendorOnboardingAPI
@@ -128,13 +133,14 @@ func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodel
 	}
 
 	result, err := w.tr.GetBurnVehicleByOwnerResult(opResult)
+	w.m.Unlock()
 	if err != nil {
-		w.m.Unlock()
+		// The burn was sent, but its result can't be read. The record keeps its
+		// vehicle, so the deletion can be submitted again.
 		w.logger.Error().Err(err).Msg("Failed to get burn Vehicle result")
 		record.OnboardingStatus = OnboardingStatusBurnVehicleFailure
+		return nil, err
 	}
-
-	w.m.Unlock()
 
 	record.VehicleTokenID = null.NewInt64(0, false)
 	record.OnboardingStatus = OnboardingStatusBurnVehicleSuccess
@@ -145,27 +151,9 @@ func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodel
 }
 
 func (w *DeleteWorker) update(ctx context.Context, record *dbmodels.Vin, args DeleteArgs, columns boil.Columns) error {
-	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to begin transaction")
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil && err == nil {
-				w.logger.Error().Err(rbErr).Msg("Failed to rollback transaction")
-			}
-		}
-	}()
-
-	_, err = record.Update(ctx, w.dbs.DBS().Writer, columns)
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to update VIN record")
-	}
-
-	if err = tx.Commit(); err != nil {
-		w.logger.Error().Err(err).Msg("Failed to commit transaction")
-		return fmt.Errorf("failed to commit transaction: %w", err)
+	if _, err := record.Update(ctx, w.dbs.DBS().Writer, columns); err != nil {
+		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
+		return fmt.Errorf("failed to update VIN record: %w", err)
 	}
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")

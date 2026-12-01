@@ -2,7 +2,6 @@ package onboarding
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
 	"github.com/DIMO-Network/go-zerodev"
@@ -36,12 +35,18 @@ func (a DisconnectArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
+// sdBurnTransactor is the part of the transactions client the disconnect worker uses.
+type sdBurnTransactor interface {
+	SendSignedUserOperation(op *zerodev.UserOperation, waitForReceipt bool) (*zerodev.UserOperationResult, error)
+	GetBurnSDByOwnerResult(result *zerodev.UserOperationResult) (*transactions.BurnSDByOwnerResult, error)
+}
+
 type DisconnectWorker struct {
 	settings *config.Settings
 	logger   zerolog.Logger
 	identity service.IdentityAPI
 	dbs      *db.Store
-	tr       *transactions.Client
+	tr       sdBurnTransactor
 	ws       service.SDWalletsAPI
 	m        sync.RWMutex
 	vendor   VendorOnboardingAPI
@@ -130,7 +135,7 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 		err = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update disconnection status")
-			record.OnboardingStatus = OnboardingStatusConnectFailure
+			record.OnboardingStatus = OnboardingStatusDisconnectFailure
 			return nil, err
 		}
 
@@ -142,7 +147,7 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 		err := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update disconnection status")
-			record.OnboardingStatus = OnboardingStatusConnectFailure
+			record.OnboardingStatus = OnboardingStatusDisconnectFailure
 			return nil, err
 		}
 	}
@@ -170,13 +175,14 @@ func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels
 	}
 
 	result, err := w.tr.GetBurnSDByOwnerResult(opResult)
+	w.m.Unlock()
 	if err != nil {
-		w.m.Unlock()
+		// The burn was sent, but its result can't be read. The record keeps its SD
+		// and SD wallet index, so the disconnect can be submitted again.
 		w.logger.Error().Err(err).Msg("Failed to get burn SD result")
 		record.OnboardingStatus = OnboardingStatusBurnSDFailure
+		return nil, err
 	}
-
-	w.m.Unlock()
 
 	record.WalletIndex = null.NewInt64(0, false)
 	record.SyntheticTokenID = null.NewInt64(0, false)
@@ -188,27 +194,9 @@ func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels
 }
 
 func (w *DisconnectWorker) update(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs, columns boil.Columns) error {
-	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to begin transaction")
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil && err == nil {
-				w.logger.Error().Err(rbErr).Msg("Failed to rollback transaction")
-			}
-		}
-	}()
-
-	_, err = record.Update(ctx, w.dbs.DBS().Writer, columns)
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to update VIN record")
-	}
-
-	if err = tx.Commit(); err != nil {
-		w.logger.Error().Err(err).Msg("Failed to commit transaction")
-		return fmt.Errorf("failed to commit transaction: %w", err)
+	if _, err := record.Update(ctx, w.dbs.DBS().Writer, columns); err != nil {
+		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
+		return fmt.Errorf("failed to update VIN record: %w", err)
 	}
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
