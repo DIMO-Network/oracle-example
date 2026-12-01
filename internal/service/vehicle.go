@@ -293,6 +293,26 @@ func (ds *Vehicle) UpdateVinIfStatus(ctx context.Context, vin *dbmodels.Vin, sta
 	return updated == 1, nil
 }
 
+// RestartVinIfStatus moves the VIN's record to toStatus with its vehicle and SD
+// token IDs and its SD wallet index cleared, so the next mint makes a new vehicle
+// and SD, if its status in the database is still fromStatus. It reports whether it
+// did.
+func (ds *Vehicle) RestartVinIfStatus(ctx context.Context, vin string, fromStatus, toStatus int) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(fromStatus),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: toStatus,
+		dbmodels.VinColumns.VehicleTokenID:   null.Int64{},
+		dbmodels.VinColumns.SyntheticTokenID: null.Int64{},
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to restart VIN record: %w", err)
+	}
+	return updated == 1, nil
+}
+
 // ClaimVin binds the VIN's onboarding to the owner and moves it to status, so the
 // owner verifies it again, if the record is still as the caller read it (its owner
 // and status), and nothing is minted for it or held for a mint: no vehicle token ID

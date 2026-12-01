@@ -63,6 +63,25 @@ func mintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) 
 	return false, nil
 }
 
+// RecentMintWindow is how long after its mint job was queued a VIN's vehicle may be
+// missing from identity-api only because it isn't indexed yet. identity-api reads
+// the chain's contract events, which in prod reach it about 10s after a mint.
+const RecentMintWindow = 15 * time.Minute
+
+// HasRecentMintJob reports whether a mint job was queued for the VIN within
+// RecentMintWindow, in any state.
+func HasRecentMintJob(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+	list, err := jobs.JobList(ctx, river.NewJobListParams().
+		Kinds(OnboardingArgs{}.Kind()).
+		Where("args->>'vin' = @vin AND created_at > now() - make_interval(secs => @window)",
+			river.NamedArgs{"vin": vin, "window": RecentMintWindow.Seconds()}).
+		First(1))
+	if err != nil {
+		return false, fmt.Errorf("failed to look up recent mint jobs for VIN %s: %w", vin, err)
+	}
+	return len(list.Jobs) > 0, nil
+}
+
 // ChainMint is a vehicle and SD minted on chain.
 type ChainMint struct {
 	VehicleTokenID   int64

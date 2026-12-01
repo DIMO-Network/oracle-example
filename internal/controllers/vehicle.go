@@ -215,6 +215,11 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 
 	// Check if the vehicle is available in identity-api
 	identityVehicle, err := (v.identity).FetchVehicleByTokenID(tokenIDToRegister.Int())
+	if errors.Is(err, service.ErrIdentityVehicleNotFound) {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "Vehicle not found",
+		})
+	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Failed to load vehicle from Identity API",
@@ -486,6 +491,16 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 		for _, vin := range validVinsWithCountryCode {
 			item := verification{vin: vin}
 			record, ok := indexedDbVins[vin.Vin]
+			// A VIN whose minted vehicle was burned since is onboarded again from the
+			// start, with a new vehicle and SD.
+			if ok {
+				if _, err := v.restartBurnedVehicle(c.Context(), record); err != nil {
+					localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to restart the VIN's onboarding")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' onboardings",
+					})
+				}
+			}
 			switch {
 			case !ok:
 				item.record = &dbmodels.Vin{

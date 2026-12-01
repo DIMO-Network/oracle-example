@@ -145,6 +145,12 @@ func IsDisconnectFailed(status int) bool {
 	return status == OnboardingStatusDisconnectSubmitFailure || status == OnboardingStatusBurnSDFailure || status == OnboardingStatusDisconnectFailure
 }
 
+// IsSettled reports whether no job is working on a record in the status: its mint
+// succeeded, its SD was burned, or its last step failed.
+func IsSettled(status int) bool {
+	return status == OnboardingStatusMintSuccess || status == OnboardingStatusBurnSDSuccess || IsFailure(status)
+}
+
 func IsBurnPending(status int) bool {
 	return status > OnboardingStatusDeleteSubmitUnknown && status < OnboardingStatusBurnVehicleSuccess
 }
