@@ -45,6 +45,12 @@ type VehicleController struct {
 	mintRecovery *onboarding.MintRecovery
 	vehicles     onboarding.VehicleLookup
 	sds          onboarding.SDLookup
+	sdBurns      sdBurnOperations
+}
+
+// sdBurnOperations builds the user operation by which an SD's owner burns it.
+type sdBurnOperations interface {
+	GetBurnSDByOwnerUserOperationAndHash(owner common.Address, syntheticDeviceTokenID *big.Int) (*zerodev.UserOperation, *common.Hash, error)
 }
 
 func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, identity service.IdentityAPI, vs *service.Vehicle, riverClient *river.Client[pgx.Tx], ws service.SDWalletsAPI, tr *transactions.Client) *VehicleController {
@@ -61,6 +67,7 @@ func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, id
 		c.mintRecovery = onboarding.NewMintRecovery(*logger, onboarding.NewRegistryMintLookup(tr), ws, vs)
 		c.vehicles = onboarding.NewRegistryVehicleLookup(tr)
 		c.sds = onboarding.NewRegistrySDLookup(tr)
+		c.sdBurns = tr
 	}
 	return c
 }
@@ -1343,7 +1350,7 @@ func (v *VehicleController) GetDisconnectDataForVins(c *fiber.Ctx) error {
 				})
 			}
 
-			op, hash, err := v.tr.GetBurnSDByOwnerUserOperationAndHash(walletAddress, big.NewInt(dbVin.SyntheticTokenID.Int64))
+			op, hash, err := v.sdBurns.GetBurnSDByOwnerUserOperationAndHash(walletAddress, big.NewInt(dbVin.SyntheticTokenID.Int64))
 			if err != nil {
 				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 					"error": "Failed to get Burn SD operation data",
@@ -1466,7 +1473,18 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 				continue
 			}
 
-			if v.canSubmitDisconnectJob(dbVin) {
+			submit := v.canSubmitDisconnectJob(dbVin)
+			if !submit {
+				submit, err = v.interruptedDisconnect(c.Context(), dbVin)
+				if err != nil {
+					localLog.Error().Err(err).Str(logfields.VIN, disconnect.Vin).Msg("Failed to check the VIN's disconnect")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' SDs",
+					})
+				}
+			}
+
+			if submit {
 				localLog.Debug().Str(logfields.VIN, disconnect.Vin).Msg("Submitting disconnect job")
 
 				op := disconnect.UserOperation

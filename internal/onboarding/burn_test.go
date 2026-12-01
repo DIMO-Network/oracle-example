@@ -331,3 +331,29 @@ func TestFailedBurnSettlesAgainstTheChain(t *testing.T) {
 		})
 	}
 }
+
+// TestInterruptedDisconnectRunsAgain: a disconnect submitted again after its job
+// died between the vendor disconnect and the burn repeats every step: the vendor
+// disconnect of a VIN disconnected already, then the burn.
+func TestInterruptedDisconnectRunsAgain(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+	settings.EnableVendorConnection = true
+	record := connectedRecord("ABCDEFG1234560041", 161)
+	record.OnboardingStatus = OnboardingStatusDisconnectSuccess
+	record.ConnectionStatus = null.String{}
+	record.DisconnectionStatus = null.StringFrom("succeeded")
+	insertRecord(t, pdb, record)
+	vendor := &fakeVendor{}
+	tr := &burnTransactor{}
+	w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tr, vendor: vendor}
+
+	require.NoError(t, w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: record.Vin}}))
+
+	require.Equal(t, []string{record.Vin}, vendor.disconnectedVIN)
+	require.Equal(t, 1, tr.sent)
+	saved := findRecord(t, pdb, record.Vin)
+	require.Equal(t, OnboardingStatusBurnSDSuccess, saved.OnboardingStatus)
+	require.False(t, saved.SyntheticTokenID.Valid)
+	require.False(t, saved.WalletIndex.Valid)
+}

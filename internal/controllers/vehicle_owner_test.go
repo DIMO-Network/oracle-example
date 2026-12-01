@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"time"
 
+	"github.com/DIMO-Network/go-zerodev"
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/mocks"
@@ -767,5 +769,48 @@ func (s *VehicleControllerTestSuite) TestDisconnectSettlesABurnedSD() {
 		s.Contains(body, `"status":"Success"`)
 		requireBurned("ABCDEFG1234567893")
 		s.Empty(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), "nothing is left to burn")
+	})
+}
+
+// sdBurnOps builds an empty SD burn user operation.
+type sdBurnOps struct{}
+
+func (sdBurnOps) GetBurnSDByOwnerUserOperationAndHash(common.Address, *big.Int) (*zerodev.UserOperation, *common.Hash, error) {
+	return &zerodev.UserOperation{}, &common.Hash{}, nil
+}
+
+// TestInterruptedDisconnectCanBeSubmittedAgain: a disconnect whose job died after
+// it disconnected the vendor, and before it burned the SD, left the record at
+// DisconnectSuccess with the SD on chain. No disconnect could be submitted for it
+// again, so the SD was never burned. It's submitted again like a failed one now,
+// while no disconnect job for the VIN is working.
+func (s *VehicleControllerTestSuite) TestInterruptedDisconnectCanBeSubmittedAgain() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:                 ownerTestVIN,
+		OnboardingStatus:    onboarding.OnboardingStatusDisconnectSuccess,
+		OwnerAddress:        null.StringFrom(walletA.Hex()),
+		VehicleTokenID:      null.Int64From(ownerTestVehicle),
+		SyntheticTokenID:    null.Int64From(ownerTestSD),
+		WalletIndex:         null.Int64From(ownerTestVehicle),
+		DisconnectionStatus: null.StringFrom("succeeded"),
+	})
+	c := s.ownerTestController(ownedVehicle(ownerTestVehicle, walletA, ownerTestSD))
+	c.sdBurns = sdBurnOps{}
+	appA := s.appFor(walletA, c)
+
+	status, body := s.do(appA, "GET", "/vehicle/disconnect?vins="+ownerTestVIN, "")
+	s.Require().Equal(fiber.StatusOK, status, body)
+	s.Contains(body, ownerTestVIN, "the owner gets the SD's burn to sign")
+
+	status, body = s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+	s.Require().Equal(fiber.StatusOK, status, body)
+	s.Contains(body, `"status":"Pending"`)
+	s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1)
+
+	s.Run("not while a disconnect job for the VIN is working", func() {
+		status, body := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.NotContains(body, `"status":"Pending"`)
+		s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1)
 	})
 }

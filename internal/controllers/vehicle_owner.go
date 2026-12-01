@@ -125,6 +125,27 @@ func (v *VehicleController) settleBurnedSD(ctx context.Context, record *dbmodels
 	return true, nil
 }
 
+// interruptedDisconnect reports whether the record's disconnect was interrupted
+// and may be submitted again, like a failed one: its job disconnected the vendor
+// (DisconnectSuccess) and died before it burned the SD, which is still on chain,
+// and no disconnect job is working on it. Every step of a disconnect is safe to
+// repeat. An SD gone from chain is settled by settleBurnedSD instead.
+func (v *VehicleController) interruptedDisconnect(ctx context.Context, record *dbmodels.Vin) (bool, error) {
+	if record.OnboardingStatus != onboarding.OnboardingStatusDisconnectSuccess || !record.SyntheticTokenID.Valid ||
+		v.riverClient == nil || v.sds == nil {
+		return false, nil
+	}
+	live, err := onboarding.HasLiveDisconnectJob(ctx, v.riverClient, record.Vin)
+	if err != nil || live {
+		return false, err
+	}
+	burned, err := onboarding.SDBurned(ctx, v.sds, v.ws, record)
+	if err != nil {
+		return false, err
+	}
+	return !burned, nil
+}
+
 // vehicleBurned reports whether the record's minted vehicle was burned since its
 // mint, by its owner deleting it outside this oracle say. The record would block
 // the VIN for good, so the VIN's onboarding is restarted, to be minted again with
