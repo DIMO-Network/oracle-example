@@ -1,6 +1,9 @@
 package controllers
 
 import (
+	"context"
+	"errors"
+
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/mocks"
@@ -11,6 +14,20 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/volatiletech/null/v8"
 )
+
+// chainVehicles is the chain as a vehicle lookup sees it: the vehicles in it exist.
+type chainVehicles map[int64]bool
+
+func (c chainVehicles) VehicleExists(_ context.Context, vehicleTokenID int64) (bool, error) {
+	return c[vehicleTokenID], nil
+}
+
+// chainDown is a chain that can't be reached.
+type chainDown struct{}
+
+func (chainDown) VehicleExists(context.Context, int64) (bool, error) {
+	return false, errors.New("RPC unavailable")
+}
 
 // mintedRecord is a VIN onboarded by wallet A: its vehicle and SD minted, with an
 // SD wallet index.
@@ -86,6 +103,41 @@ func (s *VehicleControllerTestSuite) TestVerifyRestartsAVINWhoseVehicleWasBurned
 		status, body := s.do(appA, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567804"))
 		s.Require().Equal(fiber.StatusOK, status, body)
 		s.requireNotRestarted("ABCDEFG1234567804", 304)
+	})
+
+	s.Run("a vehicle identity-api hasn't indexed yet is on chain, so it's left alone", func() {
+		s.insertVin(mintedRecord("ABCDEFG1234567806", 306))
+		c := s.ownerTestController(models.Vehicle{TokenID: 300, Owner: walletA.String()})
+		c.vehicles = chainVehicles{300: true, 306: true}
+
+		status, body := s.do(s.appFor(walletA, c), "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567806"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.requireNotRestarted("ABCDEFG1234567806", 306)
+	})
+
+	s.Run("a burn the chain can't confirm is left alone", func() {
+		s.insertVin(mintedRecord("ABCDEFG1234567807", 307))
+		c := s.ownerTestController(models.Vehicle{TokenID: 300, Owner: walletA.String()})
+		c.vehicles = chainDown{}
+
+		status, body := s.do(s.appFor(walletA, c), "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567807"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.requireNotRestarted("ABCDEFG1234567807", 307)
+	})
+
+	s.Run("a request refused for another VIN restarts nothing", func() {
+		s.insertVin(mintedRecord("ABCDEFG1234567808", 308))
+		// The second VIN has vehicle 309, which is wallet B's, so only B verifies it.
+		s.insertVin(&dbmodels.Vin{
+			Vin:              "ABCDEFG1234567809",
+			OnboardingStatus: onboarding.OnboardingStatusSubmitUnknown,
+			VehicleTokenID:   null.Int64From(309),
+		})
+		app := s.ownerTestApp(walletA, models.Vehicle{TokenID: 309, Owner: walletB.String()})
+
+		status, body := s.do(app, "POST", "/vehicle/verify", verifyBodyFor("ABCDEFG1234567808", "ABCDEFG1234567809"))
+		s.Require().Equal(fiber.StatusForbidden, status, body)
+		s.requireNotRestarted("ABCDEFG1234567808", 308)
 	})
 
 	s.Run("without River a recent mint can't be ruled out, so it's left alone", func() {

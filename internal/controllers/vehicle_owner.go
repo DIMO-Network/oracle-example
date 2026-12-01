@@ -77,51 +77,60 @@ func (v *VehicleController) canTakeOver(ctx context.Context, record *dbmodels.Vi
 	return !live, nil
 }
 
-// restartBurnedVehicle restarts the onboarding of a VIN whose minted vehicle
-// identity-api says doesn't exist, so the VIN can be onboarded again with a new
-// vehicle and SD. That vehicle was burned after the mint, for example by its owner
-// deleting it, and the record would otherwise block the VIN for good. A mint from
-// moments ago may just not be indexed yet, so a record with a recent mint job is
-// left alone, as is one a job is working on or that changed since it was read. It
-// reports whether it restarted the record, and updates it.
-func (v *VehicleController) restartBurnedVehicle(ctx context.Context, record *dbmodels.Vin) (bool, error) {
+// vehicleBurned reports whether the record's minted vehicle was burned since its
+// mint, by its owner deleting it outside this oracle say. The record would block
+// the VIN for good, so the VIN's onboarding is restarted, to be minted again with
+// a new vehicle and SD. identity-api not having the vehicle is only a hint: an
+// indexer behind the chain doesn't have a fresh mint either, and restarting that
+// mint would mint the VIN a second vehicle. So a record with a recent mint job is
+// left alone, and the burn is confirmed on chain. A lookup that can't answer
+// leaves the record alone too.
+func (v *VehicleController) vehicleBurned(ctx context.Context, record *dbmodels.Vin) bool {
 	if !record.VehicleTokenID.Valid || !onboarding.IsSettled(record.OnboardingStatus) {
-		return false, nil
+		return false
 	}
 	if _, err := v.identity.FetchVehicleByTokenID(record.VehicleTokenID.Int64); !errors.Is(err, service.ErrIdentityVehicleNotFound) {
-		return false, nil
+		return false
 	}
 
-	// Restarting a mint that is merely not indexed yet would mint the VIN a second
-	// vehicle, so a lookup that can't answer leaves the record alone too.
 	logger := v.logger.With().Str(logfields.VIN, record.Vin).Int64(logfields.VehicleTokenID, record.VehicleTokenID.Int64).Logger()
 	if v.riverClient == nil {
-		logger.Warn().Msg("Minted vehicle of the VIN's onboarding no longer exists, but without River a recent mint can't be ruled out. Left the onboarding as it is.")
-		return false, nil
+		logger.Warn().Msg("identity-api doesn't have the minted vehicle of the VIN's onboarding, but without River a recent mint can't be ruled out. Left the onboarding as it is.")
+		return false
 	}
 	recent, err := onboarding.HasRecentMintJob(ctx, v.riverClient, record.Vin)
 	if err != nil {
-		logger.Warn().Err(err).Msg("Minted vehicle of the VIN's onboarding no longer exists, but couldn't rule out a recent mint. Left the onboarding as it is.")
-		return false, nil
+		logger.Warn().Err(err).Msg("identity-api doesn't have the minted vehicle of the VIN's onboarding, but couldn't rule out a recent mint. Left the onboarding as it is.")
+		return false
 	}
 	if recent {
-		return false, nil
+		return false
 	}
 
-	restarted, err := v.vs.RestartVinIfStatus(ctx, record.Vin, record.OnboardingStatus, onboarding.OnboardingStatusVendorValidationSuccess)
+	if v.vehicles == nil {
+		logger.Warn().Msg("identity-api doesn't have the minted vehicle of the VIN's onboarding, but without a chain connection its burn can't be confirmed. Left the onboarding as it is.")
+		return false
+	}
+	exists, err := v.vehicles.VehicleExists(ctx, record.VehicleTokenID.Int64)
 	if err != nil {
-		return false, fmt.Errorf("failed to restart the onboarding of VIN %s: %w", record.Vin, err)
+		logger.Warn().Err(err).Msg("identity-api doesn't have the minted vehicle of the VIN's onboarding, but couldn't confirm its burn on chain. Left the onboarding as it is.")
+		return false
 	}
-	if !restarted {
-		return false, nil
+	if exists {
+		logger.Warn().Msg("identity-api doesn't have the minted vehicle of the VIN's onboarding, but it's on chain. Left the onboarding as it is.")
+		return false
 	}
+	return true
+}
 
-	logger.Warn().Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
-		Msg("Minted vehicle of the VIN's onboarding no longer exists. Restarted the onboarding so the VIN can be minted again.")
-
-	record.OnboardingStatus = onboarding.OnboardingStatusVendorValidationSuccess
-	record.VehicleTokenID = null.Int64{}
-	record.SyntheticTokenID = null.Int64{}
-	record.WalletIndex = null.Int64{}
-	return true, nil
+// restartedRecord is the record of a VIN whose vehicle was burned, as restarting
+// its onboarding leaves it: verified, with no vehicle, SD or SD wallet index, so
+// the next mint makes a new vehicle and SD.
+func restartedRecord(record *dbmodels.Vin) *dbmodels.Vin {
+	restarted := *record
+	restarted.OnboardingStatus = onboarding.OnboardingStatusVendorValidationSuccess
+	restarted.VehicleTokenID = null.Int64{}
+	restarted.SyntheticTokenID = null.Int64{}
+	restarted.WalletIndex = null.Int64{}
+	return &restarted
 }

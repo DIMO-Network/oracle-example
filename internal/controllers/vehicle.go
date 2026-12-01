@@ -43,6 +43,7 @@ type VehicleController struct {
 	ws           service.SDWalletsAPI
 	tr           *transactions.Client
 	mintRecovery *onboarding.MintRecovery
+	vehicles     onboarding.VehicleLookup
 }
 
 func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, identity service.IdentityAPI, vs *service.Vehicle, riverClient *river.Client[pgx.Tx], ws service.SDWalletsAPI, tr *transactions.Client) *VehicleController {
@@ -57,6 +58,7 @@ func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, id
 	}
 	if tr != nil {
 		c.mintRecovery = onboarding.NewMintRecovery(*logger, onboarding.NewRegistryMintLookup(tr), ws, vs)
+		c.vehicles = onboarding.NewRegistryVehicleLookup(tr)
 	}
 	return c
 }
@@ -486,6 +488,10 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 			submit   bool
 			isNew    bool
 			takeOver bool
+			// restart: the VIN's minted vehicle was burned, and its onboarding is
+			// restarted from restartFrom, the status it was read with.
+			restart     bool
+			restartFrom int
 		}
 		verifications := make([]verification, 0, len(validVinsWithCountryCode))
 		minted := make([]*dbmodels.Vin, 0)
@@ -493,14 +499,11 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 			item := verification{vin: vin}
 			record, ok := indexedDbVins[vin.Vin]
 			// A VIN whose minted vehicle was burned since is onboarded again from the
-			// start, with a new vehicle and SD.
-			if ok {
-				if _, err := v.restartBurnedVehicle(c.Context(), record); err != nil {
-					localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to restart the VIN's onboarding")
-					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-						"error": "Failed to check the VINs' onboardings",
-					})
-				}
+			// start, with a new vehicle and SD. It's decided as restarted here, and
+			// restarted once every VIN is decided.
+			if ok && v.vehicleBurned(c.Context(), record) {
+				item.restart, item.restartFrom = true, record.OnboardingStatus
+				record = restartedRecord(record)
 			}
 			switch {
 			case !ok:
@@ -544,6 +547,26 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 
 		if err := v.requireOnboardingOwner(minted, walletAddress); err != nil {
 			return onboardingOwnerError(c, err)
+		}
+
+		for _, item := range verifications {
+			if !item.restart {
+				continue
+			}
+			restarted, err := v.vs.RestartVinIfStatus(c.Context(), item.vin.Vin, item.restartFrom, item.record.OnboardingStatus)
+			if err != nil {
+				localLog.Error().Err(err).Str(logfields.VIN, item.vin.Vin).Msg("Failed to restart the VIN's onboarding")
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to check the VINs' onboardings",
+				})
+			}
+			if !restarted {
+				return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+					"error": fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", item.vin.Vin),
+				})
+			}
+			localLog.Warn().Str(logfields.VIN, item.vin.Vin).
+				Msg("Minted vehicle of the VIN's onboarding was burned. Restarted the onboarding so the VIN can be minted again.")
 		}
 
 		for _, item := range verifications {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
+	"github.com/DIMO-Network/go-transactions/contracts/vehicleid"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/shared/pkg/logfields"
@@ -68,13 +69,20 @@ func mintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) 
 // the chain's contract events, which in prod reach it about 10s after a mint.
 const RecentMintWindow = 15 * time.Minute
 
-// HasRecentMintJob reports whether a mint job was queued for the VIN within
-// RecentMintWindow, in any state.
+// HasRecentMintJob reports whether a mint job for the VIN was queued, ran or
+// ended within RecentMintWindow, in any state.
 func HasRecentMintJob(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+	return hasMintJobWithin(ctx, jobs, vin, RecentMintWindow)
+}
+
+// hasMintJobWithin reports whether a mint job for the VIN was queued, ran or ended
+// within the window, in any state. A job's row stays until River's job cleaner
+// deletes it, a day after it ended or a week if it failed: long past the window.
+func hasMintJobWithin(ctx context.Context, jobs JobLister, vin string, window time.Duration) (bool, error) {
 	list, err := jobs.JobList(ctx, river.NewJobListParams().
 		Kinds(OnboardingArgs{}.Kind()).
-		Where("args->>'vin' = @vin AND created_at > now() - make_interval(secs => @window)",
-			river.NamedArgs{"vin": vin, "window": RecentMintWindow.Seconds()}).
+		Where("args->>'vin' = @vin AND greatest(created_at, attempted_at, finalized_at) > now() - make_interval(secs => @window)",
+			river.NamedArgs{"vin": vin, "window": window.Seconds()}).
 		First(1))
 	if err != nil {
 		return false, fmt.Errorf("failed to look up recent mint jobs for VIN %s: %w", vin, err)
@@ -94,9 +102,16 @@ type MintLookup interface {
 	MintBySDAddress(ctx context.Context, sdAddress common.Address) (*ChainMint, error)
 }
 
+// VehicleLookup tells whether a vehicle exists on chain.
+type VehicleLookup interface {
+	// VehicleExists reports whether the vehicle NFT exists: not once it's burned.
+	VehicleExists(ctx context.Context, vehicleTokenID int64) (bool, error)
+}
+
 type registryMintLookup struct {
 	chain                    ethereum.ContractCaller
 	registry                 *registry.Registry
+	vehicleID                *vehicleid.Vehicleid
 	registryAddress          common.Address
 	vehicleIDAddress         common.Address
 	syntheticDeviceIDAddress common.Address
@@ -105,13 +120,36 @@ type registryMintLookup struct {
 // NewRegistryMintLookup reads mints from the DIMO registry the transactions client
 // mints through, over the client's RPC connection.
 func NewRegistryMintLookup(tr *transactions.Client) MintLookup {
+	return newRegistryMintLookup(tr)
+}
+
+// NewRegistryVehicleLookup reads vehicles from the vehicle NFT contract the
+// transactions client mints, over the client's RPC connection.
+func NewRegistryVehicleLookup(tr *transactions.Client) VehicleLookup {
+	return newRegistryMintLookup(tr)
+}
+
+func newRegistryMintLookup(tr *transactions.Client) *registryMintLookup {
 	return &registryMintLookup{
 		chain:                    ethclient.NewClient(tr.ZerodevClient.RpcClients.Network),
 		registry:                 tr.Registry,
+		vehicleID:                tr.VehicleId,
 		registryAddress:          tr.RegistryAddress,
 		vehicleIDAddress:         tr.VehicleIdAddress,
 		syntheticDeviceIDAddress: tr.SyntheticDeviceIdAddress,
 	}
+}
+
+func (l *registryMintLookup) VehicleExists(ctx context.Context, vehicleTokenID int64) (bool, error) {
+	out, err := l.chain.CallContract(ctx, ethereum.CallMsg{To: &l.vehicleIDAddress, Data: l.vehicleID.PackExists(big.NewInt(vehicleTokenID))}, (*big.Int)(nil))
+	if err != nil {
+		return false, fmt.Errorf("failed to look up vehicle %d: %w", vehicleTokenID, err)
+	}
+	exists, err := l.vehicleID.UnpackExists(out)
+	if err != nil {
+		return false, fmt.Errorf("failed to read vehicle %d: %w", vehicleTokenID, err)
+	}
+	return exists, nil
 }
 
 // MintBySDAddress returns the SD minted with the address and the vehicle it's

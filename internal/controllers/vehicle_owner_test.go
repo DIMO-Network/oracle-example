@@ -29,12 +29,27 @@ const (
 )
 
 // ownerTestApp serves the onboarding routes as the wallet, against identity-api
-// vehicles.
+// vehicles, which are on chain too.
 func (s *VehicleControllerTestSuite) ownerTestApp(wallet common.Address, vehicles ...models.Vehicle) *fiber.App {
+	return s.appFor(wallet, s.ownerTestController(vehicles...))
+}
+
+// ownerTestController onboards against identity-api vehicles, which are on chain
+// too.
+func (s *VehicleControllerTestSuite) ownerTestController(vehicles ...models.Vehicle) *VehicleController {
 	logger := zerolog.Nop()
 	identity := mocks.NewIdentityAPIMock(vehicles, []models.DeviceDefinition{{DeviceDefinitionID: ownerTestDeviceDD}})
 	c := NewVehiclesController(&config.Settings{}, &logger, identity, s.vs, s.river, nil, nil)
+	chain := chainVehicles{}
+	for _, vehicle := range vehicles {
+		chain[vehicle.TokenID] = true
+	}
+	c.vehicles = chain
+	return c
+}
 
+// appFor serves the controller's onboarding routes as the wallet.
+func (s *VehicleControllerTestSuite) appFor(wallet common.Address, c *VehicleController) *fiber.App {
 	app := fiber.New(fiber.Config{EnableSplittingOnParsers: true})
 	auth := test.AuthInjectorTestHandler("testUserID", &wallet)
 	app.Post("/vehicle/verify", auth, c.SubmitVerificationForVins)
@@ -77,7 +92,15 @@ func (s *VehicleControllerTestSuite) queuedJobs(kind string) []*rivertype.JobRow
 }
 
 func verifyBody(vin string) string {
-	body, _ := json.Marshal(SubmitVinVerificationParams{Vins: []VinWithCountryCode{{Vin: vin, CountryCode: "USA"}}})
+	return verifyBodyFor(vin)
+}
+
+func verifyBodyFor(vins ...string) string {
+	params := SubmitVinVerificationParams{}
+	for _, vin := range vins {
+		params.Vins = append(params.Vins, VinWithCountryCode{Vin: vin, CountryCode: "USA"})
+	}
+	body, _ := json.Marshal(params)
 	return string(body)
 }
 
