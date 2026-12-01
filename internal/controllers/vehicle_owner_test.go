@@ -814,3 +814,44 @@ func (s *VehicleControllerTestSuite) TestInterruptedDisconnectCanBeSubmittedAgai
 		s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1)
 	})
 }
+
+// deadJob inserts the job, and marks it as a killed pod leaves it: running, since
+// past deadAfter.
+func (s *VehicleControllerTestSuite) deadJob(args river.JobArgs, deadAfter time.Duration) {
+	job, err := s.river.Insert(s.ctx, args, nil)
+	s.Require().NoError(err)
+	_, err = s.pdb.DBS().Writer.ExecContext(s.ctx, `UPDATE river_job SET state = 'running', attempt = 1, attempted_at = $1 WHERE id = $2`,
+		time.Now().Add(-deadAfter-10*time.Minute), job.Job.ID)
+	s.Require().NoError(err)
+}
+
+// TestBurnResubmitWithADeadJob: a disconnect or deletion submitted again while a
+// job a killed pod left running held the VIN's unique slot was skipped as a
+// duplicate and answered Pending, and nothing ran it. It's answered 409 now, as a
+// mint is, so the caller retries once River's rescuer frees the slot.
+func (s *VehicleControllerTestSuite) TestBurnResubmitWithADeadJob() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:              ownerTestVIN,
+		OnboardingStatus: onboarding.OnboardingStatusBurnSDFailure,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(ownerTestVehicle),
+		SyntheticTokenID: null.Int64From(ownerTestSD),
+	})
+	s.insertVin(&dbmodels.Vin{
+		Vin:              "ABCDEFG1234567891",
+		OnboardingStatus: onboarding.OnboardingStatusBurnVehicleFailure,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(ownerTestVehicle + 1),
+	})
+	s.deadJob(onboarding.DisconnectArgs{VIN: ownerTestVIN}, onboarding.BurnJobDeadAfter)
+	s.deadJob(onboarding.DeleteArgs{VIN: "ABCDEFG1234567891"}, onboarding.BurnJobDeadAfter)
+	appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletA, ownerTestSD), ownedVehicle(ownerTestVehicle+1, walletA, 0))
+
+	status, body := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+	s.Equal(fiber.StatusConflict, status, body)
+	s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1, "only the dead job")
+
+	status, body = s.do(appA, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", "ABCDEFG1234567891"))
+	s.Equal(fiber.StatusConflict, status, body)
+	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1, "only the dead job")
+}

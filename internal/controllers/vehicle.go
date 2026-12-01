@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var vinRegexp, _ = regexp.Compile("^[A-HJ-NPR-Z0-9]{17}$")
@@ -1054,25 +1055,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusMintSubmitFailure),
 					})
 				} else {
-					if inserted.UniqueSkippedAsDuplicate {
-						// A job a killed pod left running holds the VIN's slot until River's
-						// rescuer discards it: nothing would run the mint.
-						live, err := onboarding.MintJobLive(c.Context(), v.riverClient, mint.Vin)
-						if err != nil {
-							localLog.Error().Err(err).Str(logfields.VIN, mint.Vin).Msg("Failed to look up the VIN's mint jobs")
-							return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-								"error": "Failed to submit the mints",
-							})
-						}
-						if !live {
-							return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-								"error": fmt.Sprintf("A previous mint of VIN %s is still being settled, retry shortly", mint.Vin),
-							})
-						}
-						v.logger.Info().Str(logfields.VIN, mint.Vin).Msg("A minting job for the VIN is queued already")
-					} else {
-						v.logger.Debug().Str(logfields.VIN, mint.Vin).Msg("minting job submitted")
+					if refused := deadJobSlot(inserted, "mint", mint.Vin, onboarding.MintJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
 					}
+					v.logger.Debug().Str(logfields.VIN, mint.Vin).Bool("queuedAlready", inserted.UniqueSkippedAsDuplicate).Msg("minting job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     mint.Vin,
 						Status:  "Pending",
@@ -1097,6 +1083,18 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 	return c.JSON(StatusForVinsResponse{
 		Statuses: statuses,
 	})
+}
+
+// deadJobSlot answers a job insert River skipped as a duplicate of a dead job: one
+// a killed pod left marked running, past deadAfter, its kind's timeout plus slack.
+// Until River's rescuer discards it, it holds the VIN's unique job slot, and
+// nothing would run the new job. It returns the error to answer with, or nil if
+// the job was queued, or one is queued or working already.
+func deadJobSlot(inserted *rivertype.JobInsertResult, what, vin string, deadAfter time.Duration) *fiber.Error {
+	if !inserted.UniqueSkippedAsDuplicate || !onboarding.JobDead(inserted.Job, deadAfter) {
+		return nil
+	}
+	return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("A previous %s of VIN %s is still being settled, retry shortly", what, vin))
 }
 
 func (v *VehicleController) getValidatedMintingData(data *VinTransactionData, _ common.Address) (*VinTransactionData, error) {
@@ -1490,7 +1488,8 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 				op := disconnect.UserOperation
 				op.Signature = disconnect.Signature
 
-				_, err = v.riverClient.Insert(c.Context(), onboarding.DisconnectArgs{
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.DisconnectArgs{
 					VIN:           disconnect.Vin,
 					UserOperation: disconnect.UserOperation,
 				}, nil)
@@ -1503,6 +1502,9 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusDisconnectSubmitFailure),
 					})
 				} else {
+					if refused := deadJobSlot(inserted, "disconnect", disconnect.Vin, onboarding.BurnJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
+					}
 					v.logger.Debug().Str(logfields.VIN, disconnect.Vin).Msg("disconnect job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     disconnect.Vin,

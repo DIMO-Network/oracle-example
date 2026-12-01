@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/friendsofgo/errors"
 	"github.com/gofiber/fiber/v2"
+	"github.com/riverqueue/river/rivertype"
 	"math/big"
 	"slices"
 	"strings"
@@ -227,7 +228,8 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 				op := deleteVehicle.UserOperation
 				op.Signature = deleteVehicle.Signature
 
-				_, err = v.riverClient.Insert(c.Context(), onboarding.DeleteArgs{
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.DeleteArgs{
 					VIN:           deleteVehicle.Vin,
 					UserOperation: deleteVehicle.UserOperation,
 				}, nil)
@@ -240,6 +242,9 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusDeleteSubmitFailure),
 					})
 				} else {
+					if refused := deadJobSlot(inserted, "deletion", deleteVehicle.Vin, onboarding.BurnJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
+					}
 					v.logger.Debug().Str(logfields.VIN, deleteVehicle.Vin).Msg("deleteVehicle job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     deleteVehicle.Vin,

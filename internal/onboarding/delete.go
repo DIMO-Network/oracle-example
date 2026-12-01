@@ -72,7 +72,7 @@ func NewDeleteWorker(settings *config.Settings, logger zerolog.Logger, identity 
 	}
 }
 
-func (w *DeleteWorker) Timeout(*river.Job[DeleteArgs]) time.Duration { return 30 * time.Minute }
+func (w *DeleteWorker) Timeout(*river.Job[DeleteArgs]) time.Duration { return BurnJobTimeout }
 
 func (w *DeleteWorker) Work(ctx context.Context, job *river.Job[DeleteArgs]) error {
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Msg("Delete VIN")

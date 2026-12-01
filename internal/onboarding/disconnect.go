@@ -73,7 +73,7 @@ func NewDisconnectWorker(settings *config.Settings, logger zerolog.Logger, ident
 	}
 }
 
-func (w *DisconnectWorker) Timeout(*river.Job[DisconnectArgs]) time.Duration { return 30 * time.Minute }
+func (w *DisconnectWorker) Timeout(*river.Job[DisconnectArgs]) time.Duration { return BurnJobTimeout }
 
 func (w *DisconnectWorker) Work(ctx context.Context, job *river.Job[DisconnectArgs]) error {
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Msg("Disconnection VIN")

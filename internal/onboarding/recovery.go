@@ -34,7 +34,26 @@ const MintJobTimeout = 30 * time.Minute
 // MintJobTimeout, and a mint it sent before then ends within go-zerodev's receipt
 // polling (24 polls 10s apart), each call bounded by rpcTimeout. The 10 minutes
 // past MintJobTimeout are that and slack.
-const MintJobDeadAfter = MintJobTimeout + 10*time.Minute
+const MintJobDeadAfter = MintJobTimeout + jobDeadSlack
+
+// jobDeadSlack is how long past its timeout a job still marked running is taken
+// for dead.
+const jobDeadSlack = 10 * time.Minute
+
+// BurnJobTimeout is how long River lets a disconnect or delete job run before
+// cancelling it.
+const BurnJobTimeout = 30 * time.Minute
+
+// BurnJobDeadAfter is how long after it started a disconnect or delete job still
+// marked running is taken for dead.
+const BurnJobDeadAfter = BurnJobTimeout + jobDeadSlack
+
+// JobDead reports whether the job is one a killed pod left marked running: it
+// started longer ago than deadAfter, its kind's timeout plus slack. Until River's
+// rescuer discards it, it holds its VIN's unique job slot.
+func JobDead(job *rivertype.JobRow, deadAfter time.Duration) bool {
+	return job.State == rivertype.JobStateRunning && job.AttemptedAt != nil && time.Since(*job.AttemptedAt) >= deadAfter
+}
 
 // isMintInFlight reports whether the status is one a mint job leaves a record in
 // before the mint is recorded as succeeded or failed: it connects (40-43), then
@@ -62,7 +81,7 @@ func MintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) 
 		return false, fmt.Errorf("failed to list mint jobs for VIN %s: %w", vin, err)
 	}
 	for _, job := range list.Jobs {
-		if job.State != rivertype.JobStateRunning || job.AttemptedAt == nil || time.Since(*job.AttemptedAt) < MintJobDeadAfter {
+		if !JobDead(job, MintJobDeadAfter) {
 			return true, nil
 		}
 	}
