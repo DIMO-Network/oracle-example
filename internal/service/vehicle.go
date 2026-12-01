@@ -234,31 +234,40 @@ func (ds *Vehicle) InsertVinToDB(ctx context.Context, vin *dbmodels.Vin) error {
 	return nil
 }
 
-// InsertOrUpdateVin inserts a new VIN record into the database.
-func (ds *Vehicle) InsertOrUpdateVin(ctx context.Context, vin *dbmodels.Vin) error {
-	tx, err := ds.pdb.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+// AttachVehicle records a vehicle minted elsewhere for the VIN: its token ID, and
+// the SD and device definition given, if the record is still as the caller read
+// it (its owner and status) and has no vehicle and no SD wallet index, so nothing
+// is minted or held for a mint for it. It reports whether it did.
+func (ds *Vehicle) AttachVehicle(ctx context.Context, vin *dbmodels.Vin, vehicleTokenID int64, syntheticTokenID null.Int64, deviceDefinitionID null.String) (bool, error) {
+	attached, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.VehicleTokenID.IsNull(),
+		dbmodels.VinWhere.WalletIndex.IsNull(),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.VehicleTokenID:     null.Int64From(vehicleTokenID),
+		dbmodels.VinColumns.SyntheticTokenID:   syntheticTokenID,
+		dbmodels.VinColumns.DeviceDefinitionID: deviceDefinitionID,
+	})
 	if err != nil {
-		ds.logger.Error().Err(err).Msgf("Failed to begin transaction for vehicle %s", vin.Vin)
-		return err
+		return false, fmt.Errorf("failed to attach vehicle to VIN record: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
-				ds.logger.Error().Err(rbErr).Msgf("InsertVinToDB: Failed to rollback transaction for vehicle %s", vin.Vin)
-			}
-		}
-	}()
-
-	err = vin.Upsert(ctx, tx, true, []string{"vin"}, boil.Infer(), boil.Infer())
-	if err != nil {
-		return fmt.Errorf("failed to insert VIN record: %v", err)
+	if attached != 1 {
+		return false, nil
 	}
 
-	if err := tx.Commit(); err != nil {
-		ds.logger.Error().Err(err).Msgf("Failed to commit transaction for vehicle %s", vin.Vin)
-		return err
-	}
+	vin.VehicleTokenID = null.Int64From(vehicleTokenID)
+	vin.SyntheticTokenID = syntheticTokenID
+	vin.DeviceDefinitionID = deviceDefinitionID
+	return true, nil
+}
 
+// UpdateVehicleIdentity saves the SD and device definition of the record's vehicle.
+func (ds *Vehicle) UpdateVehicleIdentity(ctx context.Context, vin *dbmodels.Vin) error {
+	if _, err := vin.Update(ctx, ds.pdb.DBS().Writer, boil.Whitelist(dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.DeviceDefinitionID)); err != nil {
+		return fmt.Errorf("failed to update VIN record: %w", err)
+	}
 	return nil
 }
 

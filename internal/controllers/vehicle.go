@@ -199,7 +199,8 @@ type VehicleResponse struct {
 
 // RegisterVehicle
 // @Summary Checks and registers existing vehicle in internal oracle mapping DB
-// @Description Checks and registers existing vehicle in internal oracle mapping DB
+// @Description Records a vehicle minted elsewhere, which the caller owns, for a VIN the caller verified, so the
+// @Description oracle mints only its SD. A VIN already minted is refreshed by its vehicle's owner.
 // @Produce json
 // @Success 200
 // @Security     BearerAuth
@@ -215,9 +216,10 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 			"error": "Missing or invalid VIN or Token ID",
 		})
 	}
+	vin, tokenID := vinToRegister.String(), tokenIDToRegister.Int()
 
 	// Check if the vehicle is available in identity-api
-	identityVehicle, err := (v.identity).FetchVehicleByTokenID(tokenIDToRegister.Int())
+	identityVehicle, err := (v.identity).FetchVehicleByTokenID(tokenID)
 	if errors.Is(err, service.ErrIdentityVehicleNotFound) {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error": "Vehicle not found",
@@ -243,55 +245,108 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 		})
 	}
 
-	var newVin dbmodels.Vin
-	newVin.OnboardingStatus = onboarding.OnboardingStatusSubmitUnknown
-	newVin.Vin = vinToRegister.String()
-	newVin.VehicleTokenID = null.Int64From(tokenIDToRegister.Int())
-
-	// check if this VIN is already registered
-	vin, err := v.vs.GetVehicleByExternalID(c.Context(), vinToRegister.String())
-
+	// The VIN's onboarding is bound to the wallet that verified it, and verifying
+	// it ran the vendor's Validate for that wallet. A vehicle is registered only
+	// for a VIN the caller verified, or that is minted with that vehicle already:
+	// registering one for any VIN would lock the VIN's real owner out of it.
+	record, err := v.vs.GetVehicleByVin(c.Context(), vin)
+	if errors.Is(err, service.ErrVehicleNotFound) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": fmt.Sprintf("VIN %s has not been verified; verify it before registering its vehicle", vin),
+		})
+	}
 	if err != nil {
-		// if now found, we're still good, so fail only on other errors
-		if !errors.Is(err, service.ErrVehicleNotFound) {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"error": "Failed to load vehicle from Database",
-			})
-		}
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "Failed to load vehicle from Database",
+		})
 	}
 
-	if vin != nil {
+	if record.VehicleTokenID.Valid {
 		// If registered VIN has TokenID, but it's different, that's bad
-		if !vin.VehicleTokenID.IsZero() && vin.VehicleTokenID.Int64 != tokenIDToRegister.Int() {
+		if record.VehicleTokenID.Int64 != tokenID {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"error": "Vehicle VIN assigned to another TokenID",
 			})
 		}
 
-		newVin = *vin
-	}
-
-	if identityVehicle.SyntheticDevice.TokenID != 0 {
-		newVin.SyntheticTokenID = null.Int64From(identityVehicle.SyntheticDevice.TokenID)
-	}
-
-	if identityVehicle.Definition.ID != "" {
-		newVin.DeviceDefinitionID = null.StringFrom(identityVehicle.Definition.ID)
-	}
-
-	// We allow to either insert new row or update Synthetic TokenID for existing row
-	err = v.vs.InsertOrUpdateVin(c.Context(), &newVin)
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "Failed to register Vehicle",
+		// The caller owns the VIN's vehicle: it refreshes the vehicle's SD and
+		// definition.
+		if identityVehicle.SyntheticDevice.TokenID != 0 {
+			record.SyntheticTokenID = null.Int64From(identityVehicle.SyntheticDevice.TokenID)
+		}
+		if identityVehicle.Definition.ID != "" {
+			record.DeviceDefinitionID = null.StringFrom(identityVehicle.Definition.ID)
+		}
+		if err := v.vs.UpdateVehicleIdentity(c.Context(), record); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"error": "Failed to register Vehicle",
+			})
+		}
+	} else if refused := v.attachVehicle(c.Context(), record, identityVehicle, walletAddress); refused != nil {
+		return c.Status(refused.Code).JSON(fiber.Map{
+			"error": refused.Message,
 		})
 	}
 
-	identityVehicle.VIN = vinToRegister.String()
+	identityVehicle.VIN = vin
 
 	return c.JSON(VehicleResponse{
 		Vehicle: *identityVehicle,
 	})
+}
+
+// attachVehicle records the caller's vehicle on the VIN's record, which has no
+// vehicle yet, if the caller verified the VIN and nothing is minting for it. It
+// returns the status and message to answer with if it didn't.
+func (v *VehicleController) attachVehicle(ctx context.Context, record *dbmodels.Vin, vehicle *models.Vehicle, wallet common.Address) *fiber.Error {
+	if !onboarding.IsBoundTo(record, wallet) {
+		return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf("%s: %s", errNotOnboardingOwner, record.Vin))
+	}
+	if !onboarding.IsVerified(record.OnboardingStatus) {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("VIN %s has not been verified; verify it before registering its vehicle", record.Vin))
+	}
+	// A mint in progress, or a failed one holding an SD wallet index, could still
+	// mint the VIN a vehicle of its own.
+	if record.WalletIndex.Valid {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("VIN %s has a mint in progress or one that may still land", record.Vin))
+	}
+	if v.riverClient == nil {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("Can't check whether VIN %s is being onboarded", record.Vin))
+	}
+	live, err := onboarding.HasLiveJob(ctx, v.riverClient, record.Vin)
+	if err != nil {
+		v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to look up the VIN's jobs")
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if live {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("VIN %s is being onboarded", record.Vin))
+	}
+
+	registered, err := v.vs.GetVinsByTokenIDs(ctx, []int64{vehicle.TokenID})
+	if err != nil {
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if len(registered) > 0 {
+		return fiber.NewError(fiber.StatusConflict, "Vehicle registered for another VIN")
+	}
+
+	var syntheticTokenID null.Int64
+	if vehicle.SyntheticDevice.TokenID != 0 {
+		syntheticTokenID = null.Int64From(vehicle.SyntheticDevice.TokenID)
+	}
+	deviceDefinitionID := record.DeviceDefinitionID
+	if vehicle.Definition.ID != "" {
+		deviceDefinitionID = null.StringFrom(vehicle.Definition.ID)
+	}
+	attached, err := v.vs.AttachVehicle(ctx, record, vehicle.TokenID, syntheticTokenID, deviceDefinitionID)
+	if err != nil {
+		v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to register the vehicle")
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if !attached {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", record.Vin))
+	}
+	return nil
 }
 
 type VehicleRegisterPayload struct {

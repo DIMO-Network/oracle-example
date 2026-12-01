@@ -73,6 +73,10 @@ A failed mint holds the VIN's SD wallet index, so that a retry sends the same SD
 an hour after the VIN's last mint job, if the chain has nothing minted with that index, another wallet can take the VIN
 over too, and the index is let go.
 
+To onboard a vehicle minted elsewhere, verify its VIN, then register the vehicle for it (`POST /v1/vehicle/register`
+with the VIN and the vehicle's token ID): only the wallet that verified the VIN, and owns the vehicle, may, and only
+while nothing is minting for the VIN. The oracle then mints just the vehicle's SD.
+
 ### vendor.go file
 
 This implements the onboarding process with your external system. It has a common interface with 2 functions:

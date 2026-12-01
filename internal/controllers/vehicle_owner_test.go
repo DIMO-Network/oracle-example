@@ -59,6 +59,7 @@ func (s *VehicleControllerTestSuite) appFor(wallet common.Address, c *VehicleCon
 	app.Post("/vehicle/mint", auth, c.SubmitMintDataForVins)
 	app.Post("/vehicle/disconnect", auth, c.SubmitDisconnectDataForVins)
 	app.Post("/vehicle/delete", auth, c.SubmitDeleteDataForVins)
+	app.Post("/vehicle/register", auth, c.RegisterVehicle)
 	return app
 }
 
@@ -289,6 +290,134 @@ func (s *VehicleControllerTestSuite) TestMintJobsAreUniquePerVIN() {
 		status, body := s.do(appA, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
 		s.Require().Equal(fiber.StatusOK, status, body)
 		s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 2)
+	})
+}
+
+func registerBody(vin string, tokenID int64) string {
+	return fmt.Sprintf(`{"vin": %q, "token_id": %d}`, vin, tokenID)
+}
+
+// TestRegisterVehicleIsBoundToTheOnboardingOwner: registering a vehicle for a VIN
+// checked only that the caller owned the vehicle. Any wallet could register its
+// own vehicle for a VIN it never verified, which then locked the VIN's real owner
+// out with 403s, or write its vehicle's SD and definition on another wallet's
+// verified onboarding. A vehicle is registered now only for a VIN the caller
+// verified, which ran the vendor's Validate for it, and that nothing is minting.
+func (s *VehicleControllerTestSuite) TestRegisterVehicleIsBoundToTheOnboardingOwner() {
+	// Wallet A owns vehicles 100 to 102, each with an SD and its own definition.
+	var vehicles []models.Vehicle
+	for tokenID := int64(100); tokenID <= 102; tokenID++ {
+		vehicle := ownedVehicle(tokenID, walletA, tokenID+100)
+		vehicle.Definition = models.Definition{ID: "tesla_model_3_2024"}
+		vehicles = append(vehicles, vehicle)
+	}
+	appA := s.ownerTestApp(walletA, vehicles...)
+	verified := func(vin string, owner common.Address) *dbmodels.Vin {
+		return &dbmodels.Vin{
+			Vin:                vin,
+			OnboardingStatus:   onboarding.OnboardingStatusVendorValidationSuccess,
+			OwnerAddress:       null.StringFrom(owner.Hex()),
+			DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+		}
+	}
+	requireUnchanged := func(vin string) {
+		record := s.loadVin(vin)
+		s.False(record.VehicleTokenID.Valid)
+		s.False(record.SyntheticTokenID.Valid)
+		s.Equal(ownerTestDeviceDD, record.DeviceDefinitionID.String)
+	}
+
+	s.Run("a VIN nobody verified isn't registered", func() {
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567801", 100))
+		s.Equal(fiber.StatusBadRequest, status)
+		exists, err := dbmodels.VinExists(s.ctx, s.pdb.DBS().Reader, "ABCDEFG1234567801")
+		s.Require().NoError(err)
+		s.False(exists, "the VIN's real owner can still verify it")
+	})
+
+	s.Run("another wallet's verified onboarding is left alone", func() {
+		s.insertVin(verified("ABCDEFG1234567802", walletB))
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567802", 100))
+		s.Equal(fiber.StatusForbidden, status)
+		requireUnchanged("ABCDEFG1234567802")
+	})
+
+	s.Run("an onboarding from before owners is left alone", func() {
+		record := verified("ABCDEFG1234567803", walletA)
+		record.OwnerAddress = null.String{}
+		s.insertVin(record)
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567803", 100))
+		s.Equal(fiber.StatusForbidden, status)
+		requireUnchanged("ABCDEFG1234567803")
+	})
+
+	s.Run("a VIN still being verified isn't registered", func() {
+		record := verified("ABCDEFG1234567804", walletA)
+		record.OnboardingStatus = onboarding.OnboardingStatusDecodingPending
+		s.insertVin(record)
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567804", 100))
+		s.Equal(fiber.StatusBadRequest, status)
+		requireUnchanged("ABCDEFG1234567804")
+	})
+
+	s.Run("a VIN being minted isn't registered", func() {
+		s.insertVin(verified("ABCDEFG1234567805", walletA))
+		_, err := s.river.Insert(s.ctx, onboarding.OnboardingArgs{VIN: "ABCDEFG1234567805", Owner: walletA}, nil)
+		s.Require().NoError(err)
+		failed := verified("ABCDEFG1234567806", walletA)
+		failed.OnboardingStatus = onboarding.OnboardingStatusMintFailure
+		failed.WalletIndex = null.Int64From(7)
+		s.insertVin(failed)
+
+		for _, vin := range []string{"ABCDEFG1234567805", "ABCDEFG1234567806"} {
+			status, _ := s.do(appA, "POST", "/vehicle/register", registerBody(vin, 100))
+			s.Equal(fiber.StatusConflict, status, vin)
+			requireUnchanged(vin)
+		}
+	})
+
+	s.Run("the caller's own verified VIN gets its vehicle", func() {
+		s.insertVin(verified("ABCDEFG1234567807", walletA))
+		status, body := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567807", 100))
+		s.Require().Equal(fiber.StatusOK, status, body)
+
+		record := s.loadVin("ABCDEFG1234567807")
+		s.Equal(null.Int64From(100), record.VehicleTokenID)
+		s.Equal(null.Int64From(200), record.SyntheticTokenID)
+		s.Equal("tesla_model_3_2024", record.DeviceDefinitionID.String)
+		s.Equal(onboarding.OnboardingStatusVendorValidationSuccess, record.OnboardingStatus)
+		s.Equal(walletA.Hex(), record.OwnerAddress.String)
+	})
+
+	s.Run("a vehicle registered for another VIN isn't registered again", func() {
+		s.insertVin(verified("ABCDEFG1234567808", walletA))
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567808", 100))
+		s.Equal(fiber.StatusConflict, status)
+		requireUnchanged("ABCDEFG1234567808")
+	})
+
+	s.Run("a VIN minted with another vehicle isn't changed", func() {
+		record := verified("ABCDEFG1234567809", walletA)
+		record.OnboardingStatus = onboarding.OnboardingStatusMintSuccess
+		record.VehicleTokenID = null.Int64From(101)
+		s.insertVin(record)
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567809", 102))
+		s.Equal(fiber.StatusConflict, status)
+		s.Equal(null.Int64From(101), s.loadVin("ABCDEFG1234567809").VehicleTokenID)
+	})
+
+	s.Run("a minted vehicle's owner refreshes its SD and definition", func() {
+		// Wallet B verified the VIN; its vehicle went to wallet A since.
+		record := verified("ABCDEFG1234567810", walletB)
+		record.OnboardingStatus = onboarding.OnboardingStatusMintSuccess
+		record.VehicleTokenID = null.Int64From(102)
+		s.insertVin(record)
+		status, body := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567810", 102))
+		s.Require().Equal(fiber.StatusOK, status, body)
+
+		record = s.loadVin("ABCDEFG1234567810")
+		s.Equal(null.Int64From(202), record.SyntheticTokenID)
+		s.Equal("tesla_model_3_2024", record.DeviceDefinitionID.String)
 	})
 }
 
