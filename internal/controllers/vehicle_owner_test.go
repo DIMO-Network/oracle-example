@@ -855,3 +855,33 @@ func (s *VehicleControllerTestSuite) TestBurnResubmitWithADeadJob() {
 	s.Equal(fiber.StatusConflict, status, body)
 	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1, "only the dead job")
 }
+
+// TestNoMintForAFailedDisconnect: a mint submitted for a VIN whose disconnect
+// failed reconnected the vendor and marked the record MintSuccess with an SD that
+// may have been burned, stranding the VIN. A failed disconnect or deletion moves
+// on by being submitted again, or settled, and no mint is submitted for it.
+func (s *VehicleControllerTestSuite) TestNoMintForAFailedDisconnect() {
+	statuses := []int{onboarding.OnboardingStatusDisconnectFailure, onboarding.OnboardingStatusBurnSDFailure}
+	vehicles := make([]models.Vehicle, 0, len(statuses))
+	for i, status := range statuses {
+		vehicle := int64(ownerTestVehicle + i)
+		s.insertVin(&dbmodels.Vin{
+			Vin:                fmt.Sprintf("ABCDEFG123456789%d", i),
+			OnboardingStatus:   status,
+			OwnerAddress:       null.StringFrom(walletA.Hex()),
+			DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+			VehicleTokenID:     null.Int64From(vehicle),
+			SyntheticTokenID:   null.Int64From(vehicle + 100),
+		})
+		vehicles = append(vehicles, ownedVehicle(vehicle, walletA, vehicle+100))
+	}
+	appA := s.ownerTestApp(walletA, vehicles...)
+
+	for i := range statuses {
+		vin := fmt.Sprintf("ABCDEFG123456789%d", i)
+		status, body := s.do(appA, "POST", "/vehicle/mint", mintBody(vin))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.NotContains(body, `"status":"Pending"`, vin)
+	}
+	s.Empty(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()))
+}

@@ -1146,6 +1146,12 @@ func (v *VehicleController) canSubmitMintingJob(record *dbmodels.Vin) bool {
 	if record == nil {
 		return false
 	}
+	// A disconnect or deletion that failed moves on by being submitted again, or
+	// settled against the chain. A mint would mark the record MintSuccess with an
+	// SD that may be burned.
+	if onboarding.IsFailure(record.OnboardingStatus) && record.OnboardingStatus >= onboarding.OnboardingStatusDisconnectSubmitUnknown {
+		return false
+	}
 
 	minted := onboarding.IsMinted(record.OnboardingStatus)
 	burned := onboarding.IsDisconnected(record.OnboardingStatus)
