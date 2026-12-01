@@ -65,10 +65,15 @@ THe REST endpoints that handle onboarding are in `internal/app/app.go`. The proc
 
 Minting operations above require your Developer AA Wallet address to have DCX balance to pay for the operations. 
 
+Each onboarding is bound to the DIMO wallet that verified the VIN (`vins.owner_address`). Until a vehicle is minted for
+the VIN, only that wallet may get mint data or submit the mint (others get a 403); once a vehicle is minted, only its
+owner on chain may mint an SD for it, disconnect it or delete it. Another wallet can take a VIN's onboarding over by
+verifying it, but only while nothing is minted or minting for it, and the vendor's `Validate` then runs for that wallet.
+
 ### vendor.go file
 
 This implements the onboarding process with your external system. It has a common interface with 2 functions:
-- Validate: used to check if the VIN (or identifier) is compatible with your system. You could imagine this calling out to some endpoint in your system that checks.
+- Validate: used to check if the VIN (or identifier) is compatible with your system, and that the DIMO wallet onboarding it may: its account in your system has that vehicle. You could imagine this calling out to some endpoint in your system that checks. Answer `notCapable` for a VIN the wallet's account doesn't have; otherwise anyone who knows a VIN could onboard it and receive its data.
 - Connect: actually onboards the VIN (or identifier) into your system so that it knows to allow connections however you with to implement it - Streaming, grpc, kafka, REST etc.
 
 There is an example struct implementation `ExternalOnboardingService` in this file, but feel free to change it up as needed. 

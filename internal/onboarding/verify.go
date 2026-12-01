@@ -10,8 +10,10 @@ import (
 	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/shared/pkg/db"
 	"github.com/DIMO-Network/shared/pkg/logfields"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/riverqueue/river"
 	"github.com/rs/zerolog"
+	"github.com/volatiletech/null/v8"
 	"github.com/volatiletech/sqlboiler/v4/boil"
 	"time"
 )
@@ -19,6 +21,8 @@ import (
 type VerifyArgs struct {
 	VIN         string `json:"vin"`
 	CountryCode string `json:"countryCode"`
+	// Owner is the wallet that submitted the VIN for verification.
+	Owner common.Address `json:"owner"`
 }
 
 func (a VerifyArgs) Kind() string {
@@ -66,6 +70,11 @@ func (w *VerifyWorker) Work(ctx context.Context, job *river.Job[VerifyArgs]) err
 		return err
 	}
 
+	// The VIN's onboarding may have been taken over since this job was queued.
+	if err := checkJobOwner(record, job.Args.Owner); err != nil {
+		return err
+	}
+
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Str(logfields.CountryCode, job.Args.CountryCode).Msgf("Onboarding status: %d", record.OnboardingStatus)
 	if record.OnboardingStatus == OnboardingStatusVendorValidationSuccess {
 		w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Str(logfields.CountryCode, job.Args.CountryCode).Msg("Verification already done, skipping")
@@ -103,6 +112,7 @@ func (w *VerifyWorker) GetOrCreateVinRecord(ctx context.Context, args VerifyArgs
 	vin = &dbmodels.Vin{
 		Vin:              args.VIN,
 		OnboardingStatus: OnboardingStatusDecodingUnknown,
+		OwnerAddress:     null.StringFrom(args.Owner.Hex()),
 	}
 
 	err = vin.Insert(ctx, w.dbs.DBS().Writer, boil.Infer())
@@ -155,7 +165,7 @@ func (w *VerifyWorker) ValidateWithExternalVendorAndUpdate(record *dbmodels.Vin,
 	record.OnboardingStatus = OnboardingStatusVendorValidationUnknown
 
 	if w.settings.EnableVendorCapabilityCheck {
-		validation, err := w.vendor.Validate([]string{args.VIN})
+		validation, err := w.vendor.Validate(args.Owner, []string{args.VIN})
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to validate VIN")
 			record.OnboardingStatus = OnboardingStatusVendorValidationFailure
@@ -164,8 +174,9 @@ func (w *VerifyWorker) ValidateWithExternalVendorAndUpdate(record *dbmodels.Vin,
 
 		w.logger.Debug().Str(logfields.VIN, record.Vin).Interface("validation", validation).Msg("VIN validated")
 
-		if validation[0].Status == "notCapable " || validation[0].Status == "noDataFound" {
-			w.logger.Error().Str("vin", args.VIN).Str("status", validation[0].Status).Msg("VIN validation failed")
+		// The vendor refuses a VIN it can't connect, or that the owner's account doesn't have.
+		if len(validation) == 0 || validation[0].Status == "notCapable" || validation[0].Status == "noDataFound" {
+			w.logger.Error().Str("vin", args.VIN).Interface("validation", validation).Msg("VIN validation failed")
 			record.OnboardingStatus = OnboardingStatusVendorValidationFailure
 			return errors.New("vin validation failed")
 		}

@@ -140,6 +140,11 @@ func (w *OnboardingWorker) Work(ctx context.Context, job *river.Job[OnboardingAr
 		return err
 	}
 
+	// The VIN's onboarding may have been taken over since this job was queued.
+	if err := checkJobOwner(record, job.Args.Owner); err != nil {
+		return err
+	}
+
 	if record.OnboardingStatus < OnboardingStatusVendorValidationSuccess {
 		return fmt.Errorf("insufficient verification status")
 	}

@@ -135,8 +135,7 @@ func TestMigrateDatabaseUpgradesRiverWithJobsInFlight(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond, "job %d queued before the upgrade never completed", queued)
 
 	// The rollback path, and back up.
-	require.NoError(t, migrateDatabase(ctx, settings, "down", testMigrationsDir))
-	require.NoError(t, migrateDatabase(ctx, settings, "down", testMigrationsDir))
+	require.NoError(t, goose.DownToContext(ctx, dbConn, testMigrationsDir, versionBeforeRiverUpgrade))
 	requireTableExists(t, dbConn, "river_client", true)
 	requireTableExists(t, dbConn, "river_notification", false)
 	require.NoError(t, migrateDatabase(ctx, settings, "up", testMigrationsDir))

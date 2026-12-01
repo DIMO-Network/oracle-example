@@ -12,6 +12,7 @@ import (
 	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/oracle-example/internal/test"
 	"github.com/DIMO-Network/shared/pkg/db"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,11 +60,14 @@ func (s *VehicleControllerTestSuite) SetupSuite() {
 	dbURL := s.settings.DB.BuildConnectionString(true)
 	dbPool, _ := pgxpool.New(s.ctx, dbURL)
 
+	// The client isn't started, so the jobs handlers insert stay queued for tests to
+	// inspect; it inserts every kind without a worker for it.
 	riverClient, _ := river.NewClient(riverpgxv5.New(dbPool), &river.Config{
 		Queues: map[string]river.QueueConfig{
 			river.QueueDefault: {MaxWorkers: 10},
 		},
-		Workers: workers,
+		Workers:             workers,
+		SkipUnknownJobCheck: true,
 	})
 
 	s.river = riverClient
@@ -95,6 +99,11 @@ func TestVehicleControllerTestSuite(t *testing.T) {
 	suite.Run(t, new(VehicleControllerTestSuite))
 }
 
+var (
+	walletA = common.HexToAddress("0x00000000000000000000000000000000000000A1")
+	walletB = common.HexToAddress("0x00000000000000000000000000000000000000B2")
+)
+
 type deps struct {
 	logger   zerolog.Logger
 	identity service.IdentityAPI
@@ -122,7 +131,7 @@ func (s *VehicleControllerTestSuite) TestGetVerificationStatusForVins() {
 	app := fiber.New(fiber.Config{
 		EnableSplittingOnParsers: true,
 	})
-	app.Get("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", nil), c.GetVerificationStatusForVins)
+	app.Get("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", &walletA), c.GetVerificationStatusForVins)
 
 	s.Run("Get verification status for empty VIN list", func() {
 		req := test.BuildRequest("GET", "/vehicle/verify?vins=", "")
@@ -280,7 +289,7 @@ func (s *VehicleControllerTestSuite) TestSubmitVerificationForVins_InvalidVins()
 	app := fiber.New(fiber.Config{
 		EnableSplittingOnParsers: true,
 	})
-	app.Post("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", nil), c.SubmitVerificationForVins)
+	app.Post("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", &walletA), c.SubmitVerificationForVins)
 
 	s.Run("Submit empty VIN list", func() {
 		payload := SubmitVinVerificationParams{
@@ -361,7 +370,7 @@ func (s *VehicleControllerTestSuite) TestSubmitVerificationForVins_ValidVins() {
 	app := fiber.New(fiber.Config{
 		EnableSplittingOnParsers: true,
 	})
-	app.Post("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", nil), c.SubmitVerificationForVins)
+	app.Post("/vehicle/verify", test.AuthInjectorTestHandler("testUserID", &walletA), c.SubmitVerificationForVins)
 
 	s.Run("Get verification status for list of valid, unknown VINs", func() {
 		payload := SubmitVinVerificationParams{

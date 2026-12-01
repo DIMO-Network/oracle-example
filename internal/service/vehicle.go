@@ -7,6 +7,7 @@ import (
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/models"
 	"github.com/DIMO-Network/shared/pkg/db"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/friendsofgo/errors"
 	"github.com/rs/zerolog"
 	"github.com/volatiletech/null/v8"
@@ -259,6 +260,33 @@ func (ds *Vehicle) InsertOrUpdateVin(ctx context.Context, vin *dbmodels.Vin) err
 	}
 
 	return nil
+}
+
+// ClaimVin binds the VIN's onboarding to the owner and moves it to status, so the
+// owner verifies it again, if the record is still as the caller read it (its owner
+// and status), and nothing is minted for it or held for a mint: no vehicle token ID
+// and no SD wallet index. It reports whether it did.
+func (ds *Vehicle) ClaimVin(ctx context.Context, vin *dbmodels.Vin, owner common.Address, status int) (bool, error) {
+	claimed, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.VehicleTokenID.IsNull(),
+		dbmodels.VinWhere.WalletIndex.IsNull(),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OwnerAddress:     null.StringFrom(owner.Hex()),
+		dbmodels.VinColumns.OnboardingStatus: status,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to claim VIN record: %w", err)
+	}
+	if claimed != 1 {
+		return false, nil
+	}
+
+	vin.OwnerAddress = null.StringFrom(owner.Hex())
+	vin.OnboardingStatus = status
+	return true, nil
 }
 
 // UpdateEnrollmentStatus updates the enrollment status and external ID of a VIN record.

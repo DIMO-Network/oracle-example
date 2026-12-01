@@ -146,7 +146,8 @@ func TruncateTables(db *sql.DB, t *testing.T) {
 	}
 }
 
-// AuthInjectorTestHandler injects fake jwt with sub
+// AuthInjectorTestHandler injects fake jwt with sub, and with an address, the
+// wallet the access middleware puts in the context.
 func AuthInjectorTestHandler(userID string, userEthAddr *common.Address) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		claims := jwt.MapClaims{
@@ -155,6 +156,7 @@ func AuthInjectorTestHandler(userID string, userEthAddr *common.Address) fiber.H
 		}
 		if userEthAddr != nil {
 			claims["ethereum_address"] = userEthAddr.Hex()
+			c.Locals("wallet", *userEthAddr)
 		}
 		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 

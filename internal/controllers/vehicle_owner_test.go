@@ -1,0 +1,294 @@
+package controllers
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"github.com/DIMO-Network/oracle-example/internal/config"
+	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
+	"github.com/DIMO-Network/oracle-example/internal/mocks"
+	"github.com/DIMO-Network/oracle-example/internal/models"
+	"github.com/DIMO-Network/oracle-example/internal/onboarding"
+	"github.com/DIMO-Network/oracle-example/internal/test"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/gofiber/fiber/v2"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/rs/zerolog"
+	"github.com/volatiletech/null/v8"
+	"github.com/volatiletech/sqlboiler/v4/boil"
+)
+
+const (
+	ownerTestVIN      = "ABCDEFG1234567890"
+	ownerTestVehicle  = 100
+	ownerTestSD       = 200
+	ownerTestDeviceDD = "ford_bronco_2025"
+)
+
+// ownerTestApp serves the onboarding routes as the wallet, against identity-api
+// vehicles.
+func (s *VehicleControllerTestSuite) ownerTestApp(wallet common.Address, vehicles ...models.Vehicle) *fiber.App {
+	logger := zerolog.Nop()
+	identity := mocks.NewIdentityAPIMock(vehicles, []models.DeviceDefinition{{DeviceDefinitionID: ownerTestDeviceDD}})
+	c := NewVehiclesController(&config.Settings{}, &logger, identity, s.vs, s.river, nil, nil)
+
+	app := fiber.New(fiber.Config{EnableSplittingOnParsers: true})
+	auth := test.AuthInjectorTestHandler("testUserID", &wallet)
+	app.Post("/vehicle/verify", auth, c.SubmitVerificationForVins)
+	app.Get("/vehicle/mint", auth, c.GetMintDataForVins)
+	app.Post("/vehicle/mint", auth, c.SubmitMintDataForVins)
+	app.Post("/vehicle/disconnect", auth, c.SubmitDisconnectDataForVins)
+	app.Post("/vehicle/delete", auth, c.SubmitDeleteDataForVins)
+	return app
+}
+
+// ownedVehicle is the identity-api vehicle, owned by the wallet.
+func ownedVehicle(tokenID int64, wallet common.Address, sd int64) models.Vehicle {
+	return models.Vehicle{TokenID: tokenID, Owner: wallet.String(), SyntheticDevice: models.SyntheticDevice{TokenID: sd}}
+}
+
+func (s *VehicleControllerTestSuite) do(app *fiber.App, method, url, body string) (int, string) {
+	response, err := app.Test(test.BuildRequest(method, url, body))
+	s.Require().NoError(err)
+	defer response.Body.Close() //nolint:errcheck
+	read, err := io.ReadAll(response.Body)
+	s.Require().NoError(err)
+	return response.StatusCode, string(read)
+}
+
+func (s *VehicleControllerTestSuite) insertVin(record *dbmodels.Vin) {
+	s.Require().NoError(record.Insert(s.ctx, s.pdb.DBS().Writer, boil.Infer()))
+}
+
+func (s *VehicleControllerTestSuite) loadVin(vin string) *dbmodels.Vin {
+	record, err := dbmodels.FindVin(s.ctx, s.pdb.DBS().Reader, vin)
+	s.Require().NoError(err)
+	return record
+}
+
+// queuedJobs returns the jobs of the kind in the order they were inserted.
+func (s *VehicleControllerTestSuite) queuedJobs(kind string) []*rivertype.JobRow {
+	list, err := s.river.JobList(s.ctx, river.NewJobListParams().Kinds(kind).First(100))
+	s.Require().NoError(err)
+	return list.Jobs
+}
+
+func verifyBody(vin string) string {
+	body, _ := json.Marshal(SubmitVinVerificationParams{Vins: []VinWithCountryCode{{Vin: vin, CountryCode: "USA"}}})
+	return string(body)
+}
+
+func mintBody(vin string) string {
+	body, _ := json.Marshal(MintDataForVins{VinMintingData: []VinTransactionData{{Vin: vin, Signature: []byte{1}}}})
+	return string(body)
+}
+
+func userOperationBody(field, vin string) string {
+	return fmt.Sprintf(`{%q: [{"vin": %q, "userOperation": {}, "signature": "0x01"}]}`, field, vin)
+}
+
+// TestSubmitVerificationBindsTheOnboarding: verifying a VIN binds its onboarding to
+// the caller. Another wallet can't verify it while that onboarding is in flight or
+// minted, and takes it over, verifying it for itself, once it's idle.
+func (s *VehicleControllerTestSuite) TestSubmitVerificationBindsTheOnboarding() {
+	appA, appB := s.ownerTestApp(walletA), s.ownerTestApp(walletB)
+
+	s.Run("first wallet to verify a VIN owns its onboarding", func() {
+		status, body := s.do(appA, "POST", "/vehicle/verify", verifyBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Equal(walletA.Hex(), s.loadVin(ownerTestVIN).OwnerAddress.String)
+
+		jobs := s.queuedJobs(onboarding.VerifyArgs{}.Kind())
+		s.Require().Len(jobs, 1)
+		var args onboarding.VerifyArgs
+		s.Require().NoError(json.Unmarshal(jobs[0].EncodedArgs, &args))
+		s.Equal(walletA, args.Owner)
+	})
+
+	s.Run("another wallet can't verify it while its verification is queued", func() {
+		status, _ := s.do(appB, "POST", "/vehicle/verify", verifyBody(ownerTestVIN))
+		s.Equal(fiber.StatusForbidden, status)
+		s.Equal(walletA.Hex(), s.loadVin(ownerTestVIN).OwnerAddress.String)
+		s.Len(s.queuedJobs(onboarding.VerifyArgs{}.Kind()), 1)
+	})
+
+	s.Run("another wallet takes an idle onboarding over and verifies it again", func() {
+		jobs := s.queuedJobs(onboarding.VerifyArgs{}.Kind())
+		_, err := s.river.JobCancel(s.ctx, jobs[0].ID)
+		s.Require().NoError(err)
+		record := s.loadVin(ownerTestVIN)
+		record.OnboardingStatus = onboarding.OnboardingStatusVendorValidationSuccess
+		_, err = record.Update(s.ctx, s.pdb.DBS().Writer, boil.Infer())
+		s.Require().NoError(err)
+
+		status, body := s.do(appB, "POST", "/vehicle/verify", verifyBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		record = s.loadVin(ownerTestVIN)
+		s.Equal(walletB.Hex(), record.OwnerAddress.String)
+		s.Equal(onboarding.OnboardingStatusSubmitUnknown, record.OnboardingStatus, "verification starts over for the new owner")
+
+		jobs = s.queuedJobs(onboarding.VerifyArgs{}.Kind())
+		s.Require().Len(jobs, 2)
+		var args onboarding.VerifyArgs
+		s.Require().NoError(json.Unmarshal(jobs[1].EncodedArgs, &args))
+		s.Equal(walletB, args.Owner)
+	})
+
+	s.Run("an onboarding holding an SD wallet index can't be taken over", func() {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              "ABCDEFG1234567891",
+			OnboardingStatus: onboarding.OnboardingStatusMintFailure,
+			OwnerAddress:     null.StringFrom(walletA.Hex()),
+			WalletIndex:      null.Int64From(7),
+		})
+		status, _ := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567891"))
+		s.Equal(fiber.StatusForbidden, status)
+		s.Equal(walletA.Hex(), s.loadVin("ABCDEFG1234567891").OwnerAddress.String)
+	})
+
+	s.Run("an onboarding from before owners is taken over by the next wallet to verify it", func() {
+		s.insertVin(&dbmodels.Vin{Vin: "ABCDEFG1234567892", OnboardingStatus: onboarding.OnboardingStatusVendorValidationSuccess})
+		status, body := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567892"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Equal(walletB.Hex(), s.loadVin("ABCDEFG1234567892").OwnerAddress.String)
+	})
+
+	s.Run("a VIN with a minted vehicle is verified only by the vehicle's owner", func() {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              "ABCDEFG1234567893",
+			OnboardingStatus: onboarding.OnboardingStatusSubmitUnknown,
+			VehicleTokenID:   null.Int64From(ownerTestVehicle),
+		})
+		appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletA, 0))
+		appB := s.ownerTestApp(walletB, ownedVehicle(ownerTestVehicle, walletA, 0))
+
+		status, _ := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567893"))
+		s.Equal(fiber.StatusForbidden, status)
+		status, body := s.do(appA, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567893"))
+		s.Equal(fiber.StatusOK, status, body)
+	})
+}
+
+// TestMintIsBoundToTheOnboardingOwner: only the wallet onboarding a VIN gets its
+// mint data and submits its mint, and submitting never creates a record.
+func (s *VehicleControllerTestSuite) TestMintIsBoundToTheOnboardingOwner() {
+	appA, appB := s.ownerTestApp(walletA), s.ownerTestApp(walletB)
+	mintKind := onboarding.OnboardingArgs{}.Kind()
+
+	s.Run("submitting a VIN that was never verified creates nothing", func() {
+		status, _ := s.do(appA, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+		s.Equal(fiber.StatusBadRequest, status)
+		exists, err := dbmodels.VinExists(s.ctx, s.pdb.DBS().Reader, ownerTestVIN)
+		s.Require().NoError(err)
+		s.False(exists)
+		s.Empty(s.queuedJobs(mintKind))
+	})
+
+	s.insertVin(&dbmodels.Vin{
+		Vin:                ownerTestVIN,
+		OnboardingStatus:   onboarding.OnboardingStatusVendorValidationSuccess,
+		OwnerAddress:       null.StringFrom(walletA.Hex()),
+		DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+	})
+
+	s.Run("another wallet gets no mint data", func() {
+		status, _ := s.do(appB, "GET", "/vehicle/mint?vins="+ownerTestVIN, "")
+		s.Equal(fiber.StatusForbidden, status)
+	})
+
+	s.Run("another wallet can't submit the mint", func() {
+		status, _ := s.do(appB, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+		s.Equal(fiber.StatusForbidden, status)
+		s.Empty(s.queuedJobs(mintKind))
+	})
+
+	s.Run("the owner submits the mint, and the record is left to the job", func() {
+		status, body := s.do(appA, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+
+		jobs := s.queuedJobs(mintKind)
+		s.Require().Len(jobs, 1)
+		var args onboarding.OnboardingArgs
+		s.Require().NoError(json.Unmarshal(jobs[0].EncodedArgs, &args))
+		s.Equal(walletA, args.Owner)
+		s.Equal(1, jobs[0].MaxAttempts)
+		s.Equal(onboarding.OnboardingStatusVendorValidationSuccess, s.loadVin(ownerTestVIN).OnboardingStatus)
+	})
+
+	s.Run("an SD for a minted vehicle is submitted by the vehicle's owner, not the wallet that verified it", func() {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              "ABCDEFG1234567891",
+			OnboardingStatus: onboarding.OnboardingStatusBurnSDSuccess,
+			OwnerAddress:     null.StringFrom(walletA.Hex()),
+			VehicleTokenID:   null.Int64From(ownerTestVehicle),
+		})
+		// The vehicle went to wallet B since A onboarded it.
+		appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletB, 0))
+		appB := s.ownerTestApp(walletB, ownedVehicle(ownerTestVehicle, walletB, 0))
+
+		status, _ := s.do(appA, "POST", "/vehicle/mint", mintBody("ABCDEFG1234567891"))
+		s.Equal(fiber.StatusForbidden, status)
+		status, body := s.do(appB, "POST", "/vehicle/mint", mintBody("ABCDEFG1234567891"))
+		s.Equal(fiber.StatusOK, status, body)
+	})
+}
+
+// TestDisconnectAndDeleteNeedTheVehicleOwner: a disconnect stops the vehicle's data
+// at the vendor, so only the vehicle's owner may submit it, or a deletion; and
+// neither creates a record for a VIN that has none.
+func (s *VehicleControllerTestSuite) TestDisconnectAndDeleteNeedTheVehicleOwner() {
+	disconnectKind, deleteKind := onboarding.DisconnectArgs{}.Kind(), onboarding.DeleteArgs{}.Kind()
+
+	s.Run("unknown VINs create nothing", func() {
+		appA := s.ownerTestApp(walletA)
+		status, _ := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+		s.Equal(fiber.StatusBadRequest, status)
+		status, _ = s.do(appA, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", ownerTestVIN))
+		s.Equal(fiber.StatusBadRequest, status)
+		exists, err := dbmodels.VinExists(s.ctx, s.pdb.DBS().Reader, ownerTestVIN)
+		s.Require().NoError(err)
+		s.False(exists)
+	})
+
+	s.Run("disconnect", func() {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              ownerTestVIN,
+			OnboardingStatus: onboarding.OnboardingStatusMintSuccess,
+			OwnerAddress:     null.StringFrom(walletA.Hex()),
+			VehicleTokenID:   null.Int64From(ownerTestVehicle),
+			SyntheticTokenID: null.Int64From(ownerTestSD),
+		})
+		appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletA, ownerTestSD))
+		appB := s.ownerTestApp(walletB, ownedVehicle(ownerTestVehicle, walletA, ownerTestSD))
+
+		status, _ := s.do(appB, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+		s.Equal(fiber.StatusForbidden, status)
+		s.Empty(s.queuedJobs(disconnectKind))
+
+		status, body := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Len(s.queuedJobs(disconnectKind), 1)
+		s.Equal(onboarding.OnboardingStatusMintSuccess, s.loadVin(ownerTestVIN).OnboardingStatus, "the record is left to the job")
+	})
+
+	s.Run("delete", func() {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              "ABCDEFG1234567891",
+			OnboardingStatus: onboarding.OnboardingStatusBurnSDSuccess,
+			OwnerAddress:     null.StringFrom(walletA.Hex()),
+			VehicleTokenID:   null.Int64From(ownerTestVehicle + 1),
+		})
+		appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle+1, walletA, 0))
+		appB := s.ownerTestApp(walletB, ownedVehicle(ownerTestVehicle+1, walletA, 0))
+
+		status, _ := s.do(appB, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", "ABCDEFG1234567891"))
+		s.Equal(fiber.StatusForbidden, status)
+		s.Empty(s.queuedJobs(deleteKind))
+
+		status, body := s.do(appA, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", "ABCDEFG1234567891"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Len(s.queuedJobs(deleteKind), 1)
+	})
+}
