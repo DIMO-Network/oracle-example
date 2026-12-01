@@ -73,6 +73,21 @@ func NewVerifyWorker(settings *config.Settings, logger zerolog.Logger, identity 
 	}
 }
 
+// The wait for a decoded VIN's device definition to reach identity-api: up to 12
+// lookups, 5 seconds apart.
+const (
+	deviceDefinitionWaitAttempts = 12
+	deviceDefinitionWaitInterval = 5 * time.Second
+)
+
+// VerifyJobTimeout is how long River lets a verify job run before cancelling it.
+// River's default of a minute was shorter than the device definition wait alone;
+// this covers the wait's minute of pauses and two more for the decoder, identity-api
+// and vendor calls around it.
+const VerifyJobTimeout = 3 * time.Minute
+
+func (w *VerifyWorker) Timeout(*river.Job[VerifyArgs]) time.Duration { return VerifyJobTimeout }
+
 func (w *VerifyWorker) Work(ctx context.Context, job *river.Job[VerifyArgs]) error {
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Str(logfields.CountryCode, job.Args.CountryCode).Msg("Verifying VIN")
 
@@ -160,7 +175,7 @@ func (w *VerifyWorker) DecodeVinAndUpdate(ctx context.Context, record *dbmodels.
 		}
 		w.logger.Debug().Str(logfields.VIN, args.VIN).Str(logfields.CountryCode, args.CountryCode).Str(logfields.DefinitionID, decoded.DeviceDefinitionID).Msg("VIN decoded")
 
-		dd, err := w.getOrWaitForDeviceDefinition(decoded.DeviceDefinitionID)
+		dd, err := w.getOrWaitForDeviceDefinition(ctx, decoded.DeviceDefinitionID)
 		if err != nil {
 			record.OnboardingStatus = OnboardingStatusDecodingFailure
 			return err
@@ -218,12 +233,18 @@ func (w *VerifyWorker) ValidateWithExternalVendorAndUpdate(ctx context.Context, 
 	return nil
 }
 
-func (w *VerifyWorker) getOrWaitForDeviceDefinition(deviceDefinitionID string) (*models.DeviceDefinition, error) {
+// getOrWaitForDeviceDefinition waits for the device definition to reach
+// identity-api, until the job is cancelled at its timeout.
+func (w *VerifyWorker) getOrWaitForDeviceDefinition(ctx context.Context, deviceDefinitionID string) (*models.DeviceDefinition, error) {
 	w.logger.Debug().Str(logfields.DefinitionID, deviceDefinitionID).Msg("Waiting for device definition")
-	for i := 0; i < 12; i++ {
+	for i := 0; i < deviceDefinitionWaitAttempts; i++ {
 		definition, err := w.identity.FetchDeviceDefinitionByID(deviceDefinitionID)
 		if err != nil || definition == nil || definition.DeviceDefinitionID == "" {
-			time.Sleep(5 * time.Second)
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("stopped waiting for device definition %s: %w", deviceDefinitionID, ctx.Err())
+			case <-time.After(deviceDefinitionWaitInterval):
+			}
 			w.logger.Debug().Str(logfields.DefinitionID, deviceDefinitionID).Msgf("Still waiting, retry %d", i+1)
 			continue
 		}

@@ -3,6 +3,7 @@ package onboarding
 import (
 	"context"
 	"testing"
+	"time"
 
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/service"
@@ -89,4 +90,21 @@ func TestVerifySaveFailureFailsTheJob(t *testing.T) {
 
 	require.ErrorContains(t, err, "status refused")
 	require.Equal(t, OnboardingStatusDecodingSuccess, findRecord(t, pdb, vin).OnboardingStatus)
+}
+
+// TestVerifyTimeoutCoversItsWait: verify jobs had River's default timeout of a
+// minute, though waiting for a decoded VIN's device definition alone pauses for up
+// to a minute, before the decoder, identity-api and vendor calls around it. A
+// verification that took the wait was cancelled midway. Its timeout covers the
+// wait with room to spare now, and the wait stops when River cancels the job.
+func TestVerifyTimeoutCoversItsWait(t *testing.T) {
+	w := &VerifyWorker{logger: zerolog.Nop(), identity: fakeIdentity{}}
+	require.GreaterOrEqual(t, w.Timeout(nil), deviceDefinitionWaitAttempts*deviceDefinitionWaitInterval+time.Minute)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := w.getOrWaitForDeviceDefinition(ctx, "unknown_definition")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, time.Since(start), deviceDefinitionWaitInterval, "a cancelled job stops waiting")
 }
