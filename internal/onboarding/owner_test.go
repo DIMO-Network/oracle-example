@@ -39,12 +39,15 @@ func startTestDatabase(t *testing.T) (*db.Store, config.Settings) {
 }
 
 // fakeVendor records whom it was asked to validate and connect for, and answers
-// every VIN with the status.
+// every VIN with the status. onConnect, if set, runs as a VIN is connected, which
+// then fails with connectErr if that's set.
 type fakeVendor struct {
 	status          string
 	validatedFor    []common.Address
 	connectedVINs   []string
 	disconnectedVIN []string
+	onConnect       func()
+	connectErr      error
 }
 
 func (f *fakeVendor) Validate(owner common.Address, vins []string) ([]VendorCapabilityStatus, error) {
@@ -58,7 +61,10 @@ func (f *fakeVendor) Validate(owner common.Address, vins []string) ([]VendorCapa
 
 func (f *fakeVendor) Connect(vins []string) ([]VendorConnectionStatus, error) {
 	f.connectedVINs = append(f.connectedVINs, vins...)
-	return nil, nil
+	if f.onConnect != nil {
+		f.onConnect()
+	}
+	return nil, f.connectErr
 }
 
 func (f *fakeVendor) Disconnect(vins []string) ([]VendorConnectionStatus, error) {

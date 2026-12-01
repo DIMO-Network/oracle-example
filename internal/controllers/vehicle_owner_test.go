@@ -236,6 +236,37 @@ func (s *VehicleControllerTestSuite) TestMintIsBoundToTheOnboardingOwner() {
 	})
 }
 
+// TestMintJobsAreUniquePerVIN: submitting a VIN's mint twice, from a double click
+// say, queued two mint jobs. The second could save the record it had read over the
+// first one's mint. A VIN has one mint job queued or working now, and the second
+// submit reports the VIN as queued.
+func (s *VehicleControllerTestSuite) TestMintJobsAreUniquePerVIN() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:                ownerTestVIN,
+		OnboardingStatus:   onboarding.OnboardingStatusVendorValidationSuccess,
+		OwnerAddress:       null.StringFrom(walletA.Hex()),
+		DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+	})
+	appA := s.ownerTestApp(walletA)
+
+	for range 2 {
+		status, body := s.do(appA, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Contains(body, `"status":"Pending"`)
+	}
+	s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 1)
+
+	s.Run("once the job is done, the VIN can be minted again", func() {
+		jobs := s.queuedJobs(onboarding.OnboardingArgs{}.Kind())
+		_, err := s.river.JobCancel(s.ctx, jobs[0].ID)
+		s.Require().NoError(err)
+
+		status, body := s.do(appA, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 2)
+	})
+}
+
 // TestDisconnectAndDeleteNeedTheVehicleOwner: a disconnect stops the vehicle's data
 // at the vendor, so only the vehicle's owner may submit it, or a deletion; and
 // neither creates a record for a VIN that has none.

@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pkg/errors"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"github.com/volatiletech/null/v8"
@@ -946,7 +947,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 
 			if v.canSubmitMintingJob(dbVin) {
 				localLog.Debug().Str(logfields.VIN, mint.Vin).Msg("Submitting minting job")
-				_, err = v.riverClient.Insert(c.Context(), onboarding.OnboardingArgs{
+				// A VIN has one mint job queued or working at a time: a second one, from
+				// a double submit say, is skipped, and the VIN reported as queued.
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.OnboardingArgs{
 					VIN:       mint.Vin,
 					TypedData: mint.TypedData,
 					Signature: mint.Signature,
@@ -962,7 +966,11 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusMintSubmitFailure),
 					})
 				} else {
-					v.logger.Debug().Str(logfields.VIN, mint.Vin).Msg("minting job submitted")
+					if inserted.UniqueSkippedAsDuplicate {
+						v.logger.Info().Str(logfields.VIN, mint.Vin).Msg("A minting job for the VIN is queued already")
+					} else {
+						v.logger.Debug().Str(logfields.VIN, mint.Vin).Msg("minting job submitted")
+					}
 					statuses = append(statuses, VinStatus{
 						Vin:     mint.Vin,
 						Status:  "Pending",

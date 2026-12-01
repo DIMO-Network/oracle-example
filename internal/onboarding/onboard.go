@@ -22,7 +22,9 @@ import (
 	"github.com/volatiletech/null/v8"
 	"github.com/volatiletech/sqlboiler/v4/boil"
 	"github.com/volatiletech/sqlboiler/v4/queries"
+	"github.com/volatiletech/sqlboiler/v4/queries/qm"
 	"math/big"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -87,7 +89,7 @@ type OnboardingSacd struct {
 
 type OnboardingArgs struct {
 	Owner     common.Address    `json:"owner"`
-	VIN       string            `json:"vin"`
+	VIN       string            `json:"vin" river:"unique"`
 	TypedData *signer.TypedData `json:"typedData"`
 	Signature hexutil.Bytes     `json:"signature"`
 	Sacd      *OnboardingSacd   `json:"sacd,omitempty"`
@@ -96,11 +98,17 @@ type OnboardingArgs struct {
 func (a OnboardingArgs) Kind() string {
 	return "onboard"
 }
+
+// InsertOpts: a mint job runs once, since a retry could mint again, and a VIN has
+// one mint job queued or working at a time. A second one, from a double submit
+// say, is skipped as a duplicate: it would race the first, and save the record it
+// read before the first minted over the mint.
 func (a OnboardingArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		MaxAttempts: 1,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: false,
+			ByArgs:  true,
+			ByState: liveJobStates,
 		},
 	}
 }
@@ -183,12 +191,15 @@ func (w *OnboardingWorker) Work(ctx context.Context, job *river.Job[OnboardingAr
 	}
 
 	// If there's no Vehicle Token ID, mint all
+	reloaded := false
 	if !record.VehicleTokenID.Valid {
 		w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Msg("No Vehicle Token ID, minting all")
 		record, err = w.MintVehicleWithSDAndUpdate(ctx, record, job.Args)
 		if err != nil {
 			return err
 		}
+		// The mint reloaded the record.
+		reloaded = true
 	}
 
 	// If only SD token ID is missing, mint SD
@@ -199,10 +210,11 @@ func (w *OnboardingWorker) Work(ctx context.Context, job *river.Job[OnboardingAr
 			return err
 		}
 	} else {
-		// With the token IDs: should the mint's own save have failed, MintSuccess
-		// isn't saved without them.
+		// With the token IDs the mint reloaded: should the mint's own save have
+		// failed, MintSuccess isn't saved without them. A record the job read when
+		// it started has them from the database already.
 		record.OnboardingStatus = OnboardingStatusMintSuccess
-		err = w.update(ctx, record, job.Args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex))
+		err = w.save(ctx, record, job.Args, mintColumns(reloaded)...)
 		if err != nil {
 			return err
 		}
@@ -236,12 +248,14 @@ func (w *OnboardingWorker) integrationOrConnectionID() (*big.Int, error) {
 }
 
 func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (*dbmodels.Vin, error) {
-	// make sure we save status update (and possible new DD), even once River has
-	// cancelled the job: a mint it sent must be recorded
+	// make sure we save status update, and once mint has reloaded the record its
+	// token IDs and SD wallet index, even once River has cancelled the job: a mint
+	// it sent must be recorded
+	reloaded := false
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		_ = w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex))
+		_ = w.save(saveCtx, record, args, mintColumns(reloaded)...)
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Minting Vehicle with SD")
@@ -258,7 +272,7 @@ func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, recor
 		return nil, mintNotSent(record, err)
 	}
 
-	err = w.mint(ctx, record, args, func(sdIndex uint32, sdAddress common.Address) (sendMint, error) {
+	reloaded, err = w.mint(ctx, record, args, func(sdIndex uint32, sdAddress common.Address) (sendMint, error) {
 		if record.VehicleTokenID.Valid {
 			return nil, fmt.Errorf("the record got vehicle %d while its mint waited", record.VehicleTokenID.Int64)
 		}
@@ -341,12 +355,14 @@ func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, recor
 }
 
 func (w *OnboardingWorker) MintSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (vinRecord *dbmodels.Vin, err error) {
-	// make sure we save status update (and possible new DD), even once River has
-	// cancelled the job: a mint it sent must be recorded
+	// make sure we save status update, and once mint has reloaded the record its
+	// token IDs and SD wallet index, even once River has cancelled the job: a mint
+	// it sent must be recorded
+	reloaded := false
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		_ = w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex))
+		_ = w.save(saveCtx, record, args, mintColumns(reloaded)...)
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Minting SD")
@@ -357,7 +373,7 @@ func (w *OnboardingWorker) MintSDAndUpdate(ctx context.Context, record *dbmodels
 		return nil, mintNotSent(record, err)
 	}
 
-	err = w.mint(ctx, record, args, func(sdIndex uint32, sdAddress common.Address) (sendMint, error) {
+	reloaded, err = w.mint(ctx, record, args, func(sdIndex uint32, sdAddress common.Address) (sendMint, error) {
 		if !record.VehicleTokenID.Valid {
 			return nil, errors.New("the record lost its vehicle while its mint waited")
 		}
@@ -416,33 +432,36 @@ type sendMint func() (vehicleTokenID, sdTokenID *big.Int, err error)
 // with its wallet index, right before it sends. A job killed after that leaves a
 // record that says a mint may be on chain; one killed before it, waiting on w.m
 // say, leaves a record that says nothing was sent. MintRecovery settles both.
-func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, prepare func(sdIndex uint32, sdAddress common.Address) (sendMint, error)) error {
+//
+// It reloads the record first, and reports whether it did: until then the record
+// is what the job read when it started, which may be stale.
+func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, prepare func(sdIndex uint32, sdAddress common.Address) (sendMint, error)) (bool, error) {
 	w.m.Lock()
 	defer w.m.Unlock()
 
 	// Another job for the VIN may have minted while this one waited.
 	current, err := dbmodels.FindVin(ctx, w.dbs.DBS().Writer, args.VIN)
 	if err != nil {
-		return mintNotSent(record, fmt.Errorf("failed to reload VIN record: %w", err))
+		return false, mintNotSent(record, fmt.Errorf("failed to reload VIN record: %w", err))
 	}
 	*record = *current
 	if record.OnboardingStatus == OnboardingStatusMintSuccess && record.SyntheticTokenID.Valid {
-		return nil
+		return true, nil
 	}
 	// River cancels a job at its timeout. This one may have waited that long, and
 	// past it recovery takes the job for dead.
 	if err := ctx.Err(); err != nil {
-		return mintNotSent(record, err)
+		return true, mintNotSent(record, err)
 	}
 
 	sdIndex, err := w.sdWalletIndex(ctx, record)
 	if err != nil {
-		return mintNotSent(record, err)
+		return true, mintNotSent(record, err)
 	}
 	sdAddress, err := w.ws.GetAddress(sdIndex)
 	if err != nil {
 		w.logger.Error().Err(err).Msg("Failed to get SD wallet address")
-		return mintNotSent(record, err)
+		return true, mintNotSent(record, err)
 	}
 	logger := w.logger.With().Str(logfields.VIN, args.VIN).Uint32("walletIndex", sdIndex).Str("sdAddress", sdAddress.Hex()).Logger()
 
@@ -450,23 +469,22 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 	if found, err := RecordChainMint(ctx, w.chain, record, sdAddress); err != nil || found {
 		if err != nil {
 			logger.Error().Err(err).Msg("Failed to look for the mint on chain; not minting.")
-			return mintNotSent(record, err)
+			return true, mintNotSent(record, err)
 		}
 		logger.Warn().Int64(logfields.VehicleTokenID, record.VehicleTokenID.Int64).Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
 			Msg("Mint is on chain already; recorded it instead of minting again.")
-		return nil
+		return true, nil
 	}
 
 	send, err := prepare(sdIndex, sdAddress)
 	if err != nil {
-		return mintNotSent(record, err)
+		return true, mintNotSent(record, err)
 	}
 
 	readStatus := record.OnboardingStatus
-	record.OnboardingStatus = OnboardingStatusMintPending
-	if err := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.WalletIndex)); err != nil {
+	if err := w.markMintSent(ctx, record, args); err != nil {
 		record.OnboardingStatus = readStatus
-		return mintNotSent(record, err)
+		return true, mintNotSent(record, err)
 	}
 
 	vehicleTokenID, sdTokenID, err := send()
@@ -476,7 +494,7 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 		}
 		record.SyntheticTokenID = null.Int64From(sdTokenID.Int64())
 		record.OnboardingStatus = OnboardingStatusMintSuccess
-		return nil
+		return true, nil
 	}
 
 	// The mint may be on chain all the same: its receipt was lost, or the send
@@ -487,7 +505,7 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 	if found {
 		logger.Warn().AnErr("mintError", err).Int64(logfields.VehicleTokenID, record.VehicleTokenID.Int64).Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
 			Msg("Mint didn't return its result, but it's on chain; recorded it.")
-		return nil
+		return true, nil
 	}
 	if lookupErr != nil {
 		logger.Error().Err(lookupErr).Msg("Failed to look for the mint on chain.")
@@ -497,9 +515,27 @@ func (w *OnboardingWorker) mint(ctx context.Context, record *dbmodels.Vin, args 
 		// next one sends the same SD address and can't land too.
 		logger.Error().Err(err).Msg("Failed to mint")
 		record.OnboardingStatus = OnboardingStatusMintFailure
-		return err
+		return true, err
 	}
-	return w.markMintResultUnknown(record, args, sdIndex, sdAddress)
+	return true, w.markMintResultUnknown(record, args, sdIndex, sdAddress)
+}
+
+// markMintSent saves the record MintPending, with its SD wallet index, right
+// before its mint is sent. It refuses a record that was minted meanwhile.
+func (w *OnboardingWorker) markMintSent(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) error {
+	err := w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
+		if current.OnboardingStatus == OnboardingStatusMintSuccess {
+			return errors.New("the VIN was minted while its mint was prepared")
+		}
+		record.OnboardingStatus = OnboardingStatusMintPending
+		_, err := record.Update(ctx, tx, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.WalletIndex))
+		return err
+	})
+	if err != nil {
+		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to mark the mint sent")
+		return fmt.Errorf("failed to mark the mint sent: %w", err)
+	}
+	return nil
 }
 
 // mintNotSent ends a mint attempt that sent nothing. The record is marked failed,
@@ -561,8 +597,8 @@ func (w *OnboardingWorker) sdWalletIndex(ctx context.Context, record *dbmodels.V
 func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs) (*dbmodels.Vin, error) {
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Connecting to vendor")
 
-	// make sure we save status update (and possible new DD)
-	defer (func() { _ = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)) })()
+	// make sure we save status update
+	defer (func() { _ = w.save(ctx, record, args, dbmodels.VinColumns.OnboardingStatus) })()
 
 	record.OnboardingStatus = OnboardingStatusConnectUnknown
 
@@ -576,7 +612,7 @@ func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record 
 
 		record.ConnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.DisconnectionStatus = null.String{String: "", Valid: false}
-		err = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
+		err = w.save(ctx, record, args, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update connection status")
 			record.OnboardingStatus = OnboardingStatusConnectFailure
@@ -588,7 +624,7 @@ func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record 
 		w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Vendor connection is disabled, skipping")
 		record.ConnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.DisconnectionStatus = null.String{String: "", Valid: false}
-		err := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
+		err := w.save(ctx, record, args, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update connection status")
 			record.OnboardingStatus = OnboardingStatusConnectFailure
@@ -655,13 +691,62 @@ func (w *OnboardingWorker) GetNextSDWalletIndex(ctx context.Context) (*SDWalletI
 	return &index, nil
 }
 
-func (w *OnboardingWorker) update(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, columns boil.Columns) error {
-	if _, err := record.Update(ctx, w.dbs.DBS().Writer, columns); err != nil {
+// mintColumns are the columns a mint job saves. Until mint reloads the record, it
+// is what the job read when it started, which may be stale: its token IDs and SD
+// wallet index are left out, since saving them could erase another job's mint.
+func mintColumns(reloaded bool) []string {
+	if !reloaded {
+		return []string{dbmodels.VinColumns.OnboardingStatus}
+	}
+	return []string{dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex}
+}
+
+// save saves the record's columns, but never moves a record off MintSuccess: the
+// job may have read the record before another job for the VIN minted it, and
+// saving its status would undo that mint.
+func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, columns ...string) error {
+	err := w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
+		if slices.Contains(columns, dbmodels.VinColumns.OnboardingStatus) &&
+			current.OnboardingStatus == OnboardingStatusMintSuccess && record.OnboardingStatus != OnboardingStatusMintSuccess {
+			w.logger.Info().Str(logfields.VIN, args.VIN).Int("onboardingStatus", record.OnboardingStatus).
+				Msg("VIN is minted; left its record at MintSuccess.")
+			return nil
+		}
+		_, err := record.Update(ctx, tx, boil.Whitelist(columns...))
+		return err
+	})
+	if err != nil {
 		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
 		return fmt.Errorf("failed to update VIN record: %w", err)
 	}
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
 
+	return nil
+}
+
+// withLockedRecord runs fn in a transaction with the VIN's record as the database
+// has it, locked against other writes until fn returns. An error from fn rolls
+// the transaction back.
+func (w *OnboardingWorker) withLockedRecord(ctx context.Context, vin string, fn func(tx *sql.Tx, current *dbmodels.Vin) error) error {
+	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	current, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vin), qm.For("UPDATE")).One(ctx, tx)
+	if err != nil {
+		err = fmt.Errorf("failed to lock VIN record: %w", err)
+	} else {
+		err = fn(tx, current)
+	}
+	if err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			w.logger.Error().Err(rbErr).Str(logfields.VIN, vin).Msg("Failed to roll back transaction")
+		}
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
 	return nil
 }

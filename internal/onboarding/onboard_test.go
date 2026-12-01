@@ -590,3 +590,72 @@ func TestMintRecoveryReadsRiverJobs(t *testing.T) {
 	require.NoError(t, recovery.Recover(k.ctx, client, record))
 	require.Equal(t, OnboardingStatusMintFailure, k.record(args.VIN).OnboardingStatus, "a job running past its timeout is dead")
 }
+
+// TestStaleMintJobKeepsTheMint: a second mint job for a VIN read the record before
+// the first job minted it. When it failed before its mint reloaded the record, its
+// saves wrote what it had read over the mint: no vehicle, no SD, no SD wallet
+// index, and a failed status. A next mint then got a new SD wallet index, so a new
+// SD address the registry didn't refuse: a second vehicle for the VIN. Its saves
+// now leave the token IDs and wallet index alone, and a minted record at
+// MintSuccess.
+func TestStaleMintJobKeepsTheMint(t *testing.T) {
+	parent := newMintTest(t)
+	parent.settings.EnableVendorConnection = true
+
+	testCases := []struct {
+		name string
+		vin  string
+		// fail makes the stale job fail after the first job minted the VIN.
+		fail func(k *mintTest, vendor *fakeVendor)
+	}{
+		{
+			name: "it fails before its mint reloads the record",
+			vin:  "ABCDEFG1234500501",
+			fail: func(k *mintTest, _ *fakeVendor) {
+				// identity-api has no device definition for the record.
+				record := k.record("ABCDEFG1234500501")
+				record.DeviceDefinitionID = null.StringFrom("unknown_definition")
+				k.restore(record)
+			},
+		},
+		{
+			name: "its vendor connection fails",
+			vin:  "ABCDEFG1234500502",
+			fail: func(_ *mintTest, vendor *fakeVendor) {
+				vendor.connectErr = errors.New("vendor unavailable")
+			},
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			k := parent.in(t)
+			args := k.insert(tc.vin, null.Int64{})
+
+			// The first job mints the VIN while the second one connects it.
+			var minted *dbmodels.Vin
+			vendor := &fakeVendor{onConnect: func() {
+				minted = k.record(tc.vin)
+				minted.OnboardingStatus = OnboardingStatusMintSuccess
+				minted.VehicleTokenID = null.Int64From(int64(189600 + i))
+				minted.SyntheticTokenID = null.Int64From(int64(589600 + i))
+				minted.WalletIndex = null.Int64From(int64(9600 + i))
+				k.restore(minted)
+			}}
+			tc.fail(k, vendor)
+			chain := newFakeChain()
+			tr := &chainTransactor{chain: chain}
+			w := k.worker(tr, chain)
+			w.vendor = vendor
+
+			require.Error(t, k.work(w, args))
+
+			saved := k.record(tc.vin)
+			require.Equal(t, OnboardingStatusMintSuccess, saved.OnboardingStatus)
+			require.Equal(t, minted.VehicleTokenID, saved.VehicleTokenID)
+			require.Equal(t, minted.SyntheticTokenID, saved.SyntheticTokenID)
+			require.Equal(t, minted.WalletIndex, saved.WalletIndex, "a next mint sends the minted SD's address")
+			require.Empty(t, tr.sent)
+		})
+	}
+}
