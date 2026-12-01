@@ -593,3 +593,27 @@ func (s *VehicleControllerTestSuite) TestTakeOverAFailedMint() {
 		s.Equal(null.Int64From(9), record.WalletIndex)
 	})
 }
+
+// TestMintDataWithABadTokenID: mint data for an SD built the typed data before it
+// checked the connection or integration token ID parsed, and the typed data read
+// the nil token ID of one that didn't: the request panicked.
+func (s *VehicleControllerTestSuite) TestMintDataWithABadTokenID() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:                ownerTestVIN,
+		OnboardingStatus:   onboarding.OnboardingStatusVendorValidationSuccess,
+		OwnerAddress:       null.StringFrom(walletA.Hex()),
+		DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+		VehicleTokenID:     null.Int64From(ownerTestVehicle),
+	})
+	c := s.ownerTestController(ownedVehicle(ownerTestVehicle, walletA, 0))
+
+	for _, settings := range []*config.Settings{
+		{EnableMintingWithConnectionTokenID: true, ConnectionTokenID: "not-a-token-id"},
+		{IntegrationTokenID: "not-a-token-id"},
+	} {
+		c.settings = settings
+		status, body := s.do(s.appFor(walletA, c), "GET", "/vehicle/mint?vins="+ownerTestVIN, "")
+		s.Equal(fiber.StatusInternalServerError, status)
+		s.Contains(body, "Failed to set integration or connection token ID")
+	}
+}

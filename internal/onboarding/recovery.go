@@ -231,6 +231,10 @@ func (r *MintRecovery) RecoverAll(ctx context.Context, jobs JobLister) error {
 		return fmt.Errorf("failed to load records with mints in flight: %w", err)
 	}
 	for _, record := range records {
+		// Past the run's timeout, the next run takes over.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := r.Recover(ctx, jobs, record); err != nil {
 			r.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to recover a mint.")
 		}
@@ -379,6 +383,12 @@ type MintRecoveryWorker struct {
 
 func NewMintRecoveryWorker(recovery *MintRecovery) *MintRecoveryWorker {
 	return &MintRecoveryWorker{recovery: recovery}
+}
+
+// Timeout: a run looks each in-flight record's mint up on chain, which can take
+// longer than River's default of a minute. It ends by the next period's run.
+func (w *MintRecoveryWorker) Timeout(*river.Job[MintRecoveryArgs]) time.Duration {
+	return MintRecoveryInterval
 }
 
 func (w *MintRecoveryWorker) Work(ctx context.Context, _ *river.Job[MintRecoveryArgs]) error {

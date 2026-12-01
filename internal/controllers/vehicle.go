@@ -829,25 +829,26 @@ func (v *VehicleController) GetMintDataForVins(c *fiber.Ctx) error {
 					},
 				)
 			} else if dbVin.SyntheticTokenID.IsZero() {
-
-				var integrationOrConnectionID *big.Int
-				ok := false
-
+				// The token ID is parsed before the typed data is built: the typed data
+				// reads it, and a token ID that doesn't parse is nil.
+				tokenID := v.settings.IntegrationTokenID
 				if v.settings.EnableMintingWithConnectionTokenID {
-					integrationOrConnectionID, ok = new(big.Int).SetString(v.settings.ConnectionTokenID, 10)
-					typedData = v.tr.GetMintSDTypedDataV2(integrationOrConnectionID, big.NewInt(dbVin.VehicleTokenID.Int64))
-				} else {
-					integrationOrConnectionID, ok = new(big.Int).SetString(v.settings.IntegrationTokenID, 10)
-					typedData = v.tr.GetMintSDTypedData(integrationOrConnectionID, big.NewInt(dbVin.VehicleTokenID.Int64))
+					tokenID = v.settings.ConnectionTokenID
 				}
-
+				integrationOrConnectionID, ok := new(big.Int).SetString(tokenID, 10)
 				if !ok {
-					v.logger.Error().Err(err).Msg("Failed to set integration or connection token ID")
+					localLog.Error().Str("tokenId", tokenID).Msg("Failed to set integration or connection token ID")
 					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 						"error": "Failed to set integration or connection token ID",
 					})
 				}
 
+				vehicleNode := big.NewInt(dbVin.VehicleTokenID.Int64)
+				if v.settings.EnableMintingWithConnectionTokenID {
+					typedData = v.tr.GetMintSDTypedDataV2(integrationOrConnectionID, vehicleNode)
+				} else {
+					typedData = v.tr.GetMintSDTypedData(integrationOrConnectionID, vehicleNode)
+				}
 			} else {
 				if dbVin.ConnectionStatus.String != kafka.OperationStatusFailed {
 					return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

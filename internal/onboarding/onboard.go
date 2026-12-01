@@ -679,31 +679,14 @@ type SDWalletIndex struct {
 	NextVal uint32 `boil:"nextval"`
 }
 
+// GetNextSDWalletIndex takes the next SD wallet index from its sequence. nextval
+// writes, so it runs on the writer: a read replica refuses it.
 func (w *OnboardingWorker) GetNextSDWalletIndex(ctx context.Context) (*SDWalletIndex, error) {
-	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to begin transaction")
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil && err == nil {
-				w.logger.Error().Err(rbErr).Msg("Failed to rollback transaction")
-			}
-		}
-	}()
-
 	index := SDWalletIndex{}
 	qry := fmt.Sprintf("SELECT nextval('%s.sd_wallet_index_seq');", w.settings.DB.Name)
-	err = queries.Raw(qry).Bind(ctx, w.dbs.DBS().Reader, &index)
-	if err != nil {
+	if err := queries.Raw(qry).Bind(ctx, w.dbs.DBS().Writer, &index); err != nil {
 		w.logger.Error().Err(err).Msg("Failed to get next SD wallet index")
 		return nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		w.logger.Error().Err(err).Msg("Failed to commit transaction")
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	return &index, nil
