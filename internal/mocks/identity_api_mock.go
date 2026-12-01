@@ -2,7 +2,9 @@ package mocks
 
 import (
 	"errors"
+	"fmt"
 	"github.com/DIMO-Network/oracle-example/internal/models"
+	"github.com/DIMO-Network/oracle-example/internal/service"
 )
 
 type IdentityAPIMock struct {
@@ -44,7 +46,7 @@ func (m *IdentityAPIMock) FetchVehicleByTokenID(tokenID int64) (*models.Vehicle,
 		}
 	}
 
-	return nil, errors.New("vehicle not found")
+	return nil, fmt.Errorf("%w: %d", service.ErrIdentityVehicleNotFound, tokenID)
 }
 
 func (m *IdentityAPIMock) FetchVehiclesByWalletAddress(address string) ([]models.Vehicle, error) {

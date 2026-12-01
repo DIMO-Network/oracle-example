@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -46,8 +47,7 @@ func main() {
 	zerolog.SetGlobalLevel(logLevel)
 	logger = logger.Level(logLevel)
 
-	// new context that cancels on program interrupt
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := shutdownContext()
 	defer cancel()
 	// connect to DB and make sure it is available in reasonable time
 	pdb := db.NewDbConnectionFromSettings(ctx, &settings.DB, true)
@@ -59,7 +59,7 @@ func main() {
 	subcommands.Register(subcommands.CommandsCommand(), "")
 	if len(os.Args) > 1 {
 		// CLI only mode
-		subcommands.Register(&migrateDBCmd{logger: logger, settings: settings, pdb: pdb}, "database")
+		subcommands.Register(&migrateDBCmd{logger: logger, settings: settings}, "database")
 
 		flag.Parse()
 		os.Exit(int(subcommands.Execute(ctx)))
@@ -143,6 +143,13 @@ func main() {
 	logger.Info().Msg("Server stopped.")
 }
 
+// shutdownContext is cancelled when the app is asked to stop, so it stops River
+// and the servers gracefully: on SIGTERM, which Kubernetes sends to stop a pod, or
+// on an interrupt.
+func shutdownContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func runFiber(ctx context.Context, fiberApp *fiber.App, addr string, group *errgroup.Group) {
 	group.Go(func() error {
 		if err := fiberApp.Listen(addr); err != nil {
@@ -205,6 +212,14 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 	}
 	logger.Debug().Msg("Added delete worker")
 
+	mintRecovery := onboarding.NewMintRecovery(logger, onboarding.NewRegistryMintLookup(tr), ws, os.Db)
+	err = river.AddWorkerSafely(workers, onboarding.NewMintRecoveryWorker(mintRecovery))
+	if err != nil {
+		logger.Fatal().Err(err).Msg("failed to add mint recovery worker")
+		return nil, nil, nil, err
+	}
+	logger.Debug().Msg("Added mint recovery worker")
+
 	dbURL := settings.DB.BuildConnectionString(true)
 	dbPool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
@@ -214,18 +229,30 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 
 	logger.Debug().Msg("DB pool for workers created")
 
-	riverClient, err := river.NewClient(riverpgxv5.New(dbPool), &river.Config{
-		Queues: map[string]river.QueueConfig{
-			river.QueueDefault: {MaxWorkers: 100},
-		},
-		Workers: workers,
-	})
+	riverClient, err := river.NewClient(riverpgxv5.New(dbPool), riverConfig(logger, workers))
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to create river client")
 		return nil, nil, nil, err
 	}
 
 	return riverClient, workers, dbPool, err
+}
+
+// riverConfig configures the River client that runs the onboarding jobs.
+func riverConfig(logger zerolog.Logger, workers *river.Workers) *river.Config {
+	return &river.Config{
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: 100},
+		},
+		Workers:      workers,
+		ErrorHandler: onboarding.NewJobErrorHandler(logger),
+		PeriodicJobs: []*river.PeriodicJob{onboarding.NewMintRecoveryPeriodicJob()},
+		// A job a killed pod left running is discarded when mint recovery takes it
+		// for dead, instead of an hour on: until then a dead mint job holds its
+		// VIN's unique mint job slot, and a new mint can't be queued. It's longer
+		// than every worker's timeout.
+		RescueStuckJobsAfter: onboarding.MintJobDeadAfter,
+	}
 }
 
 func runRiver(ctx context.Context, logger zerolog.Logger, riverClient *river.Client[pgx.Tx], group *errgroup.Group) {
@@ -241,6 +268,10 @@ func runRiver(ctx context.Context, logger zerolog.Logger, riverClient *river.Cli
 	group.Go(func() error {
 		<-ctx.Done()
 		logger.Debug().Msg("Stopping river client")
+		// Stop waits for running jobs. Don't use StopAndCancel or
+		// Config.SoftStopTimeout here: River puts a job cancelled by a stopping
+		// client back to available without using an attempt, so a mint job
+		// (MaxAttempts: 1) would run a second time.
 		if err := riverClient.Stop(runCtx); err != nil {
 			return fmt.Errorf("failed stop river client: %w", err)
 		}

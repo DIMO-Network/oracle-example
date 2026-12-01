@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/friendsofgo/errors"
 	"github.com/gofiber/fiber/v2"
+	"github.com/riverqueue/river/rivertype"
 	"math/big"
 	"slices"
 	"strings"
@@ -200,14 +201,26 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 			indexedDbVins[vin.Vin] = vin
 		}
 
+		// Every VIN needs an onboarded record. Creating one here made a record that
+		// blocked the VIN for everyone.
+		deleteRecords := make([]*dbmodels.Vin, 0, len(validVinsDeleteData))
 		for _, deleteVehicle := range validVinsDeleteData {
 			dbVin, ok := indexedDbVins[deleteVehicle.Vin]
 			if !ok {
-				dbVin = &dbmodels.Vin{
-					Vin:              deleteVehicle.Vin,
-					OnboardingStatus: onboarding.OnboardingStatusDeleteSubmitUnknown,
-				}
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": fmt.Sprintf("VIN %s is not onboarded", deleteVehicle.Vin),
+				})
 			}
+			deleteRecords = append(deleteRecords, dbVin)
+		}
+
+		// Only the vehicle's owner may submit its deletion.
+		if err := v.requireOnboardingOwner(deleteRecords, walletAddress); err != nil {
+			return onboardingOwnerError(c, err)
+		}
+
+		for _, deleteVehicle := range validVinsDeleteData {
+			dbVin := indexedDbVins[deleteVehicle.Vin]
 
 			if v.canSubmitDeleteJob(dbVin) {
 				localLog.Debug().Str(logfields.VIN, deleteVehicle.Vin).Msg("Submitting deleteVehicle job")
@@ -215,7 +228,8 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 				op := deleteVehicle.UserOperation
 				op.Signature = deleteVehicle.Signature
 
-				_, err = v.riverClient.Insert(c.Context(), onboarding.DeleteArgs{
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.DeleteArgs{
 					VIN:           deleteVehicle.Vin,
 					UserOperation: deleteVehicle.UserOperation,
 				}, nil)
@@ -228,6 +242,9 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusDeleteSubmitFailure),
 					})
 				} else {
+					if refused := deadJobSlot(inserted, "deletion", deleteVehicle.Vin, onboarding.BurnJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
+					}
 					v.logger.Debug().Str(logfields.VIN, deleteVehicle.Vin).Msg("deleteVehicle job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     deleteVehicle.Vin,
@@ -244,13 +261,8 @@ func (v *VehicleController) SubmitDeleteDataForVins(c *fiber.Ctx) error {
 				})
 			}
 
-			err = v.vs.InsertOrUpdateVin(c.Context(), dbVin)
-
-			if err != nil {
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-					"error": fmt.Sprintf("Failed to submit deleteVehicle: %v", deleteVehicle),
-				})
-			}
+			// The record isn't saved back here: the job just inserted may already be
+			// updating it.
 			localLog.Debug().Str(logfields.VIN, deleteVehicle.Vin).Msg("Submitted deleteVehicle for VIN")
 		}
 	}

@@ -65,10 +65,22 @@ THe REST endpoints that handle onboarding are in `internal/app/app.go`. The proc
 
 Minting operations above require your Developer AA Wallet address to have DCX balance to pay for the operations. 
 
+Each onboarding is bound to the DIMO wallet that verified the VIN (`vins.owner_address`). Until a vehicle is minted for
+the VIN, only that wallet may get mint data or submit the mint (others get a 403); once a vehicle is minted, only its
+owner on chain may mint an SD for it, disconnect it or delete it. Another wallet can take a VIN's onboarding over by
+verifying it, but only while nothing is minted or minting for it, and the vendor's `Validate` then runs for that wallet.
+A failed mint holds the VIN's SD wallet index, so that a retry sends the same SD address and can't mint the VIN twice;
+an hour after the VIN's last mint job, if the chain has nothing minted with that index, another wallet can take the VIN
+over too, and the index is let go.
+
+To onboard a vehicle minted elsewhere, verify its VIN, then register the vehicle for it (`POST /v1/vehicle/register`
+with the VIN and the vehicle's token ID): only the wallet that verified the VIN, and owns the vehicle, may, and only
+while nothing is minting for the VIN. The oracle then mints just the vehicle's SD.
+
 ### vendor.go file
 
 This implements the onboarding process with your external system. It has a common interface with 2 functions:
-- Validate: used to check if the VIN (or identifier) is compatible with your system. You could imagine this calling out to some endpoint in your system that checks.
+- Validate: used to check if the VIN (or identifier) is compatible with your system, and that the DIMO wallet onboarding it may: its account in your system has that vehicle. You could imagine this calling out to some endpoint in your system that checks. Answer `notCapable` for a VIN the wallet's account doesn't have; otherwise anyone who knows a VIN could onboard it and receive its data.
 - Connect: actually onboards the VIN (or identifier) into your system so that it knows to allow connections however you with to implement it - Streaming, grpc, kafka, REST etc.
 
 There is an example struct implementation `ExternalOnboardingService` in this file, but feel free to change it up as needed. 
@@ -154,3 +166,24 @@ section in the [DIMO Console](https://console.dimo.org).
 
 
 
+
+# Release notes
+
+### Unique SD wallet indexes (migration `20261201120000_unique_wallet_index`)
+
+This migration adds a unique index on `vins.wallet_index`, over the rows that have one: an SD wallet index is a mint's
+idempotency key, and two VINs holding the same one can't both mint. The oracle never gives two VINs the same index,
+but hand-edited data might. If it has duplicates, the migration fails, and the init container retries it in a loop.
+Check before you deploy:
+
+```sql
+SELECT wallet_index, array_agg(vin) AS vins
+FROM oracle_example.vins
+WHERE wallet_index IS NOT NULL
+GROUP BY wallet_index
+HAVING count(*) > 1;
+```
+
+For each row it returns, keep the index on the VIN whose SD was minted with it (the registry's
+`getSyntheticDeviceIdByAddress` for the index's SD address names it), and set `wallet_index` to NULL on the others,
+only if they have no SD minted and no mint in flight.

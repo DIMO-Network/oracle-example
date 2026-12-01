@@ -2,7 +2,6 @@ package onboarding
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
 	"github.com/DIMO-Network/go-zerodev"
@@ -21,20 +20,31 @@ import (
 )
 
 type DeleteArgs struct {
-	VIN           string                 `json:"vin"`
+	VIN           string                 `json:"vin" river:"unique"`
 	UserOperation *zerodev.UserOperation `json:"userOperation"`
 }
 
 func (a DeleteArgs) Kind() string {
 	return "delete"
 }
+
+// InsertOpts: a burn runs once, and a VIN has one delete job queued or working at
+// a time. A second one, from a double submit say, is skipped as a duplicate: it
+// would read the record before the first burned, and write it back.
 func (a DeleteArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		MaxAttempts: 1,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: false,
+			ByArgs:  true,
+			ByState: liveJobStates,
 		},
 	}
+}
+
+// vehicleBurnTransactor is the part of the transactions client the delete worker uses.
+type vehicleBurnTransactor interface {
+	SendSignedUserOperation(op *zerodev.UserOperation, waitForReceipt bool) (*zerodev.UserOperationResult, error)
+	GetBurnVehicleByOwnerResult(result *zerodev.UserOperationResult) (*transactions.BurnVehicleByOwnerResult, error)
 }
 
 type DeleteWorker struct {
@@ -42,7 +52,7 @@ type DeleteWorker struct {
 	logger   zerolog.Logger
 	identity service.IdentityAPI
 	dbs      *db.Store
-	tr       *transactions.Client
+	tr       vehicleBurnTransactor
 	ws       service.SDWalletsAPI
 	m        sync.RWMutex
 	vendor   VendorOnboardingAPI
@@ -62,7 +72,7 @@ func NewDeleteWorker(settings *config.Settings, logger zerolog.Logger, identity 
 	}
 }
 
-func (w *DeleteWorker) Timeout(*river.Job[DeleteArgs]) time.Duration { return 30 * time.Minute }
+func (w *DeleteWorker) Timeout(*river.Job[DeleteArgs]) time.Duration { return BurnJobTimeout }
 
 func (w *DeleteWorker) Work(ctx context.Context, job *river.Job[DeleteArgs]) error {
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Msg("Delete VIN")
@@ -100,8 +110,10 @@ func (w *DeleteWorker) Work(ctx context.Context, job *river.Job[DeleteArgs]) err
 	return nil
 }
 
+// GetVinRecord reads the VIN's record from the writer: the job's saves compare
+// against its status, which a replica may not have yet.
 func (w *DeleteWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*dbmodels.Vin, error) {
-	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Reader)
+	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Writer)
 
 	if err != nil {
 		return nil, err
@@ -110,10 +122,19 @@ func (w *DeleteWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*d
 	return vin, nil
 }
 
-func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodels.Vin, args DeleteArgs) (*dbmodels.Vin, error) {
-	// make sure we save status update (and possible new DD)
+func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodels.Vin, args DeleteArgs) (_ *dbmodels.Vin, err error) {
+	// The record is saved only while it's still at the status the job read.
+	from := record.OnboardingStatus
+
+	// make sure we save status update, even once River has cancelled the job: a
+	// burn it sent must be recorded. A failed save fails the job, unless it failed
+	// already.
 	defer (func() {
-		_ = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID))
+		saveCtx, cancel := saveContext(ctx)
+		defer cancel()
+		if saveErr := w.update(saveCtx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID)); err == nil {
+			err = saveErr
+		}
 	})()
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Burning Vehicle")
@@ -128,13 +149,14 @@ func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodel
 	}
 
 	result, err := w.tr.GetBurnVehicleByOwnerResult(opResult)
+	w.m.Unlock()
 	if err != nil {
-		w.m.Unlock()
+		// The burn was sent, but its result can't be read. The record keeps its
+		// vehicle, so the deletion can be submitted again.
 		w.logger.Error().Err(err).Msg("Failed to get burn Vehicle result")
 		record.OnboardingStatus = OnboardingStatusBurnVehicleFailure
+		return nil, err
 	}
-
-	w.m.Unlock()
 
 	record.VehicleTokenID = null.NewInt64(0, false)
 	record.OnboardingStatus = OnboardingStatusBurnVehicleSuccess
@@ -144,31 +166,8 @@ func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodel
 	return record, nil
 }
 
-func (w *DeleteWorker) update(ctx context.Context, record *dbmodels.Vin, args DeleteArgs, columns boil.Columns) error {
-	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to begin transaction")
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil && err == nil {
-				w.logger.Error().Err(rbErr).Msg("Failed to rollback transaction")
-			}
-		}
-	}()
-
-	_, err = record.Update(ctx, w.dbs.DBS().Writer, columns)
-	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to update VIN record")
-	}
-
-	if err = tx.Commit(); err != nil {
-		w.logger.Error().Err(err).Msg("Failed to commit transaction")
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
-
-	return nil
+// update saves the record's columns if its status in the database is still from,
+// the status the job read or last saved.
+func (w *DeleteWorker) update(ctx context.Context, record *dbmodels.Vin, from int, columns boil.Columns) error {
+	return updateIfStatus(ctx, w.dbs, w.logger, record, from, columns)
 }

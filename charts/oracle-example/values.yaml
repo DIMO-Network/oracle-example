@@ -120,7 +120,11 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 podDisruptionBudget:
-  minAvailable: 1
+  # With one replica, minAvailable 1 would block every node drain.
+  minAvailable: 0
+# Shutdown waits for running River jobs, and the default 30s can kill a mint part
+# way. Its receipt polling alone can take 240s.
+terminationGracePeriodSeconds: 300
 serviceMonitor:
   enabled: true
   path: /metrics

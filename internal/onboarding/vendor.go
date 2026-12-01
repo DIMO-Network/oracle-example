@@ -4,6 +4,7 @@ import (
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	"github.com/DIMO-Network/oracle-example/internal/models"
 	"github.com/DIMO-Network/oracle-example/internal/service"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/rs/zerolog"
 )
 
@@ -19,7 +20,11 @@ type VendorConnectionStatus struct {
 }
 
 type VendorOnboardingAPI interface {
-	Validate(vins []string) ([]VendorCapabilityStatus, error)
+	// Validate checks the VINs can be connected, and that the owner, the DIMO wallet
+	// onboarding them, may connect them: a VIN is only onboarded for a wallet whose
+	// account in your system has that vehicle. Without that check, anyone who knows a
+	// VIN could onboard it and receive its data.
+	Validate(owner common.Address, vins []string) ([]VendorCapabilityStatus, error)
 	Connect(vins []string) ([]VendorConnectionStatus, error)
 	Disconnect(vins []string) ([]VendorConnectionStatus, error)
 }
@@ -40,12 +45,13 @@ func NewExternalOnboardingService(settings *config.Settings, db *service.Vehicle
 	}
 }
 
-func (s *ExternalOnboardingService) Validate(vins []string) ([]VendorCapabilityStatus, error) {
-	s.logger.Debug().Strs("vins", vins).Msg("vendor.Validate")
+func (s *ExternalOnboardingService) Validate(owner common.Address, vins []string) ([]VendorCapabilityStatus, error) {
+	s.logger.Debug().Str("owner", owner.Hex()).Strs("vins", vins).Msg("vendor.Validate")
 
 	result := make([]VendorCapabilityStatus, 0, len(vins))
 
 	// Here should be any logic / API calls for external vendor system validity check (check if vehicle is capable of vendor connection)
+	// and that the owner's account in the vendor system has each VIN (answer "notCapable" otherwise)
 
 	for _, vin := range vins {
 		result = append(result, VendorCapabilityStatus{

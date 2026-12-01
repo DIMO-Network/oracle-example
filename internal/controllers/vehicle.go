@@ -1,7 +1,9 @@
 package controllers
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
@@ -20,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pkg/errors"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"github.com/volatiletech/null/v8"
@@ -28,22 +31,32 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var vinRegexp, _ = regexp.Compile("^[A-HJ-NPR-Z0-9]{17}$")
 
 type VehicleController struct {
-	settings    *config.Settings
-	logger      *zerolog.Logger
-	identity    service.IdentityAPI
-	vs          *service.Vehicle
-	riverClient *river.Client[pgx.Tx]
-	ws          service.SDWalletsAPI
-	tr          *transactions.Client
+	settings     *config.Settings
+	logger       *zerolog.Logger
+	identity     service.IdentityAPI
+	vs           *service.Vehicle
+	riverClient  *river.Client[pgx.Tx]
+	ws           service.SDWalletsAPI
+	tr           *transactions.Client
+	mintRecovery *onboarding.MintRecovery
+	vehicles     onboarding.VehicleLookup
+	sds          onboarding.SDLookup
+	sdBurns      sdBurnOperations
+}
+
+// sdBurnOperations builds the user operation by which an SD's owner burns it.
+type sdBurnOperations interface {
+	GetBurnSDByOwnerUserOperationAndHash(owner common.Address, syntheticDeviceTokenID *big.Int) (*zerodev.UserOperation, *common.Hash, error)
 }
 
 func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, identity service.IdentityAPI, vs *service.Vehicle, riverClient *river.Client[pgx.Tx], ws service.SDWalletsAPI, tr *transactions.Client) *VehicleController {
-	return &VehicleController{
+	c := &VehicleController{
 		settings:    settings,
 		logger:      logger,
 		identity:    identity,
@@ -51,6 +64,33 @@ func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, id
 		riverClient: riverClient,
 		ws:          ws,
 		tr:          tr,
+	}
+	if tr != nil {
+		c.mintRecovery = onboarding.NewMintRecovery(*logger, onboarding.NewRegistryMintLookup(tr), ws, vs)
+		c.vehicles = onboarding.NewRegistryVehicleLookup(tr)
+		c.sds = onboarding.NewRegistrySDLookup(tr)
+		c.sdBurns = tr
+	}
+	return c
+}
+
+// recoverMints settles the VINs' records whose mint job died, so they can move on:
+// one whose mint landed is recorded as minted, and one whose mint didn't can be
+// minted again. Without a River client it can't tell a dead job from a live one,
+// and does nothing.
+func (v *VehicleController) recoverMints(ctx context.Context, vins []string) {
+	if v.mintRecovery == nil || v.riverClient == nil {
+		return
+	}
+	records, err := v.vs.GetVehiclesByVins(ctx, vins)
+	if err != nil {
+		v.logger.Warn().Err(err).Msg("Failed to load records to recover mints")
+		return
+	}
+	for _, record := range records {
+		if err := v.mintRecovery.Recover(ctx, v.riverClient, record); err != nil {
+			v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to recover a mint.")
+		}
 	}
 }
 
@@ -170,7 +210,8 @@ type VehicleResponse struct {
 
 // RegisterVehicle
 // @Summary Checks and registers existing vehicle in internal oracle mapping DB
-// @Description Checks and registers existing vehicle in internal oracle mapping DB
+// @Description Records a vehicle minted elsewhere, which the caller owns, for a VIN the caller verified, so the
+// @Description oracle mints only its SD. A VIN already minted is refreshed by its vehicle's owner.
 // @Produce json
 // @Success 200
 // @Security     BearerAuth
@@ -186,9 +227,15 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 			"error": "Missing or invalid VIN or Token ID",
 		})
 	}
+	vin, tokenID := vinToRegister.String(), tokenIDToRegister.Int()
 
 	// Check if the vehicle is available in identity-api
-	identityVehicle, err := (v.identity).FetchVehicleByTokenID(tokenIDToRegister.Int())
+	identityVehicle, err := (v.identity).FetchVehicleByTokenID(tokenID)
+	if errors.Is(err, service.ErrIdentityVehicleNotFound) {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "Vehicle not found",
+		})
+	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Failed to load vehicle from Identity API",
@@ -209,55 +256,121 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 		})
 	}
 
-	var newVin dbmodels.Vin
-	newVin.OnboardingStatus = onboarding.OnboardingStatusSubmitUnknown
-	newVin.Vin = vinToRegister.String()
-	newVin.VehicleTokenID = null.Int64From(tokenIDToRegister.Int())
-
-	// check if this VIN is already registered
-	vin, err := v.vs.GetVehicleByExternalID(c.Context(), vinToRegister.String())
-
+	// The VIN's onboarding is bound to the wallet that verified it, and verifying
+	// it ran the vendor's Validate for that wallet. A vehicle is registered only
+	// for a VIN the caller verified, or that is minted with that vehicle already:
+	// registering one for any VIN would lock the VIN's real owner out of it.
+	record, err := v.vs.GetVehicleByVin(c.Context(), vin)
+	if errors.Is(err, service.ErrVehicleNotFound) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": fmt.Sprintf("VIN %s has not been verified; verify it before registering its vehicle", vin),
+		})
+	}
 	if err != nil {
-		// if now found, we're still good, so fail only on other errors
-		if !errors.Is(err, service.ErrVehicleNotFound) {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"error": "Failed to load vehicle from Database",
-			})
-		}
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "Failed to load vehicle from Database",
+		})
 	}
 
-	if vin != nil {
+	if record.VehicleTokenID.Valid {
 		// If registered VIN has TokenID, but it's different, that's bad
-		if !vin.VehicleTokenID.IsZero() && vin.VehicleTokenID.Int64 != tokenIDToRegister.Int() {
+		if record.VehicleTokenID.Int64 != tokenID {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"error": "Vehicle VIN assigned to another TokenID",
 			})
 		}
 
-		newVin = *vin
-	}
-
-	if identityVehicle.SyntheticDevice.TokenID != 0 {
-		newVin.SyntheticTokenID = null.Int64From(identityVehicle.SyntheticDevice.TokenID)
-	}
-
-	if identityVehicle.Definition.ID != "" {
-		newVin.DeviceDefinitionID = null.StringFrom(identityVehicle.Definition.ID)
-	}
-
-	// We allow to either insert new row or update Synthetic TokenID for existing row
-	err = v.vs.InsertOrUpdateVin(c.Context(), &newVin)
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "Failed to register Vehicle",
+		// The caller owns the VIN's vehicle: it refreshes the vehicle's SD and
+		// definition, only while the VIN is minted. A disconnect or mint in progress,
+		// or done, owns the SD: just after a burn, identity-api may still have the
+		// burned SD.
+		if record.OnboardingStatus != onboarding.OnboardingStatusMintSuccess {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error": fmt.Sprintf("VIN %s isn't minted; its vehicle can't be refreshed now", vin),
+			})
+		}
+		if identityVehicle.SyntheticDevice.TokenID != 0 {
+			record.SyntheticTokenID = null.Int64From(identityVehicle.SyntheticDevice.TokenID)
+		}
+		if identityVehicle.Definition.ID != "" {
+			record.DeviceDefinitionID = null.StringFrom(identityVehicle.Definition.ID)
+		}
+		refreshed, err := v.vs.UpdateVehicleIdentity(c.Context(), record)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"error": "Failed to register Vehicle",
+			})
+		}
+		if !refreshed {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error": fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", vin),
+			})
+		}
+	} else if refused := v.attachVehicle(c.Context(), record, identityVehicle, walletAddress); refused != nil {
+		return c.Status(refused.Code).JSON(fiber.Map{
+			"error": refused.Message,
 		})
 	}
 
-	identityVehicle.VIN = vinToRegister.String()
+	identityVehicle.VIN = vin
 
 	return c.JSON(VehicleResponse{
 		Vehicle: *identityVehicle,
 	})
+}
+
+// attachVehicle records the caller's vehicle on the VIN's record, which has no
+// vehicle yet, if the caller verified the VIN and nothing is minting for it. It
+// returns the status and message to answer with if it didn't.
+func (v *VehicleController) attachVehicle(ctx context.Context, record *dbmodels.Vin, vehicle *models.Vehicle, wallet common.Address) *fiber.Error {
+	if !onboarding.IsBoundTo(record, wallet) {
+		return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf("%s: %s", errNotOnboardingOwner, record.Vin))
+	}
+	if !onboarding.IsVerified(record.OnboardingStatus) {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("VIN %s has not been verified; verify it before registering its vehicle", record.Vin))
+	}
+	// A mint in progress, or a failed one holding an SD wallet index, could still
+	// mint the VIN a vehicle of its own.
+	if record.WalletIndex.Valid {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("VIN %s has a mint in progress or one that may still land", record.Vin))
+	}
+	if v.riverClient == nil {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("Can't check whether VIN %s is being onboarded", record.Vin))
+	}
+	live, err := onboarding.HasLiveJob(ctx, v.riverClient, record.Vin)
+	if err != nil {
+		v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to look up the VIN's jobs")
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if live {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("VIN %s is being onboarded", record.Vin))
+	}
+
+	registered, err := v.vs.GetVinsByTokenIDs(ctx, []int64{vehicle.TokenID})
+	if err != nil {
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if len(registered) > 0 {
+		return fiber.NewError(fiber.StatusConflict, "Vehicle registered for another VIN")
+	}
+
+	var syntheticTokenID null.Int64
+	if vehicle.SyntheticDevice.TokenID != 0 {
+		syntheticTokenID = null.Int64From(vehicle.SyntheticDevice.TokenID)
+	}
+	deviceDefinitionID := record.DeviceDefinitionID
+	if vehicle.Definition.ID != "" {
+		deviceDefinitionID = null.StringFrom(vehicle.Definition.ID)
+	}
+	attached, err := v.vs.AttachVehicle(ctx, record, vehicle.TokenID, syntheticTokenID, deviceDefinitionID)
+	if err != nil {
+		v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to register the vehicle")
+		return fiber.NewError(fiber.StatusInternalServerError, "Failed to register Vehicle")
+	}
+	if !attached {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", record.Vin))
+	}
+	return nil
 }
 
 type VehicleRegisterPayload struct {
@@ -422,9 +535,14 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 
 	localLog.Debug().Interface("validVins", validVins).Msgf("Got %d valid VINs", len(validVins))
 
+	walletAddress := c.Locals("wallet").(common.Address)
 	vinStatuses := make([]VinStatus, 0, len(params.Vins))
 
 	if len(validVins) > 0 {
+		// A mint whose job died is settled first: it looks like a mint in progress,
+		// which nobody can move on.
+		v.recoverMints(c.Context(), validVins)
+
 		dbVins, err := v.vs.GetVehiclesByVins(c.Context(), validVins)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -441,51 +559,171 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 			indexedDbVins[vin.Vin] = vin
 		}
 
+		// Decide for every VIN before changing any: a VIN the caller may not verify
+		// fails the whole request.
+		type verification struct {
+			vin      VinWithCountryCode
+			record   *dbmodels.Vin
+			submit   bool
+			isNew    bool
+			takeOver bool
+			// restart: the VIN's minted vehicle was burned, and its onboarding is
+			// restarted from restartFrom, the status it was read with.
+			restart     bool
+			restartFrom int
+		}
+		verifications := make([]verification, 0, len(validVinsWithCountryCode))
+		minted := make([]*dbmodels.Vin, 0)
 		for _, vin := range validVinsWithCountryCode {
-			dbVin, ok := indexedDbVins[vin.Vin]
-			if !ok {
-				dbVin = &dbmodels.Vin{
+			item := verification{vin: vin}
+			record, ok := indexedDbVins[vin.Vin]
+			// A VIN whose minted vehicle was burned since is onboarded again from the
+			// start, with a new vehicle and SD. It's decided as restarted here, and
+			// restarted once every VIN is decided.
+			if ok && v.vehicleBurned(c.Context(), record) {
+				item.restart, item.restartFrom = true, record.OnboardingStatus
+				record = restartedRecord(record)
+			}
+			switch {
+			case !ok:
+				item.record = &dbmodels.Vin{
 					Vin:              vin.Vin,
 					OnboardingStatus: onboarding.OnboardingStatusSubmitUnknown,
+					OwnerAddress:     null.StringFrom(walletAddress.Hex()),
 				}
-			}
-
-			if v.canSubmitVerificationJob(dbVin) {
-				localLog.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Submitting VIN verification job")
-				_, err = v.riverClient.Insert(c.Context(), onboarding.VerifyArgs{
-					VIN:         vin.Vin,
-					CountryCode: vin.CountryCode,
-				}, nil)
-
+				item.submit, item.isNew = true, true
+			case record.VehicleTokenID.Valid:
+				// A vehicle is minted for the VIN: only its owner may verify it again.
+				item.record = record
+				item.submit = v.canSubmitVerificationJob(record)
+				if item.submit {
+					minted = append(minted, record)
+				}
+			case onboarding.IsBoundTo(record, walletAddress):
+				item.record = record
+				item.submit = v.canSubmitVerificationJob(record)
+			default:
+				// Another wallet's onboarding, or one from before onboardings had owners.
+				// The caller may take it over and verify the VIN for itself, once nothing
+				// is minted or minting for it.
+				takeOver, err := v.canTakeOver(c.Context(), record)
 				if err != nil {
-					v.logger.Error().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Err(err).Msg("Failed to submit VIN verification job")
-					vinStatuses = append(vinStatuses, VinStatus{
-						Vin:     vin.Vin,
-						Status:  "Failure",
-						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusSubmitFailure),
-					})
-				} else {
-					v.logger.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("VIN verification job submitted")
-					vinStatuses = append(vinStatuses, VinStatus{
-						Vin:     vin.Vin,
-						Status:  "Pending",
-						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusSubmitPending),
+					localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to check whether the VIN's onboarding can be taken over")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' onboardings",
 					})
 				}
-			} else {
+				if !takeOver {
+					return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+						"error": fmt.Sprintf("VIN %s is being onboarded by another wallet", vin.Vin),
+					})
+				}
+				item.record = record
+				item.submit, item.takeOver = true, true
+			}
+			verifications = append(verifications, item)
+		}
+
+		if err := v.requireOnboardingOwner(minted, walletAddress); err != nil {
+			return onboardingOwnerError(c, err)
+		}
+
+		for _, item := range verifications {
+			if !item.restart {
+				continue
+			}
+			restarted, err := v.vs.RestartVinIfStatus(c.Context(), item.vin.Vin, item.restartFrom, item.record.OnboardingStatus)
+			if err != nil {
+				localLog.Error().Err(err).Str(logfields.VIN, item.vin.Vin).Msg("Failed to restart the VIN's onboarding")
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to check the VINs' onboardings",
+				})
+			}
+			if !restarted {
+				return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+					"error": fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", item.vin.Vin),
+				})
+			}
+			localLog.Warn().Str(logfields.VIN, item.vin.Vin).
+				Msg("Minted vehicle of the VIN's onboarding was burned. Restarted the onboarding so the VIN can be minted again.")
+		}
+
+		for _, item := range verifications {
+			vin, dbVin := item.vin, item.record
+			// Per VIN: a job that failed to queue for an earlier VIN must not fail this one.
+			var err error
+			if !item.submit {
 				v.logger.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Skipping VIN verification job submission")
 				vinStatuses = append(vinStatuses, VinStatus{
 					Vin:     vin.Vin,
 					Status:  onboarding.GetVerificationStatus(dbVin.OnboardingStatus),
 					Details: onboarding.GetDetailedStatus(dbVin.OnboardingStatus),
 				})
+				continue
 			}
 
-			err = v.vs.InsertOrUpdateVin(c.Context(), dbVin)
+			// The record is saved before its job is queued, and not after: the job may
+			// be updating it already.
+			switch {
+			case item.isNew:
+				err = v.vs.InsertVinToDB(c.Context(), dbVin)
+			case item.takeOver:
+				var tookOver bool
+				tookOver, err = v.vs.ClaimVin(c.Context(), dbVin, walletAddress, onboarding.OnboardingStatusSubmitUnknown)
+				if err == nil && !tookOver {
+					return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+						"error": fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", vin.Vin),
+					})
+				}
+				if err == nil {
+					localLog.Info().Str(logfields.VIN, vin.Vin).Msg("Took over the VIN's onboarding")
+				}
+			}
+			if err != nil {
+				localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to save VIN record")
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": fmt.Sprintf("Failed to submit verification for vin: %s", vin.Vin),
+				})
+			}
+
+			localLog.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Submitting VIN verification job")
+			var inserted *rivertype.JobInsertResult
+			inserted, err = v.riverClient.Insert(c.Context(), onboarding.VerifyArgs{
+				VIN:         vin.Vin,
+				CountryCode: vin.CountryCode,
+				Owner:       walletAddress,
+			}, nil)
 
 			if err != nil {
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-					"error": fmt.Sprintf("Failed to submit verification for vin: %s", vin),
+				v.logger.Error().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Err(err).Msg("Failed to submit VIN verification job")
+				vinStatuses = append(vinStatuses, VinStatus{
+					Vin:     vin.Vin,
+					Status:  "Failure",
+					Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusSubmitFailure),
+				})
+			} else {
+				// The VIN's verify job slot may hold another wallet's job, queued before
+				// this wallet took the onboarding over: that job will be cancelled, and
+				// this one was skipped, so nothing would verify the VIN.
+				if inserted.UniqueSkippedAsDuplicate {
+					var queued onboarding.VerifyArgs
+					if err := json.Unmarshal(inserted.Job.EncodedArgs, &queued); err != nil {
+						localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to read the VIN's queued verify job")
+						return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+							"error": fmt.Sprintf("Failed to submit verification for vin: %s", vin.Vin),
+						})
+					}
+					if queued.Owner != walletAddress {
+						return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+							"error": fmt.Sprintf("A verification of VIN %s by another wallet is still being settled, retry shortly", vin.Vin),
+						})
+					}
+				}
+				v.logger.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("VIN verification job submitted")
+				vinStatuses = append(vinStatuses, VinStatus{
+					Vin:     vin.Vin,
+					Status:  "Pending",
+					Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusSubmitPending),
 				})
 			}
 			localLog.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Submitted Verification for VIN")
@@ -590,6 +828,12 @@ func (v *VehicleController) GetMintDataForVins(c *fiber.Ctx) error {
 			})
 		}
 
+		// The typed data mints to the caller's wallet: only the wallet onboarding the
+		// VIN may get it.
+		if err := v.requireOnboardingOwner(dbVins, walletAddress); err != nil {
+			return onboardingOwnerError(c, err)
+		}
+
 		indexedVins := make(map[string]*dbmodels.Vin)
 		for _, vin := range dbVins {
 			indexedVins[vin.Vin] = vin
@@ -627,25 +871,26 @@ func (v *VehicleController) GetMintDataForVins(c *fiber.Ctx) error {
 					},
 				)
 			} else if dbVin.SyntheticTokenID.IsZero() {
-
-				var integrationOrConnectionID *big.Int
-				ok := false
-
+				// The token ID is parsed before the typed data is built: the typed data
+				// reads it, and a token ID that doesn't parse is nil.
+				tokenID := v.settings.IntegrationTokenID
 				if v.settings.EnableMintingWithConnectionTokenID {
-					integrationOrConnectionID, ok = new(big.Int).SetString(v.settings.ConnectionTokenID, 10)
-					typedData = v.tr.GetMintSDTypedDataV2(integrationOrConnectionID, big.NewInt(dbVin.VehicleTokenID.Int64))
-				} else {
-					integrationOrConnectionID, ok = new(big.Int).SetString(v.settings.IntegrationTokenID, 10)
-					typedData = v.tr.GetMintSDTypedData(integrationOrConnectionID, big.NewInt(dbVin.VehicleTokenID.Int64))
+					tokenID = v.settings.ConnectionTokenID
 				}
-
+				integrationOrConnectionID, ok := new(big.Int).SetString(tokenID, 10)
 				if !ok {
-					v.logger.Error().Err(err).Msg("Failed to set integration or connection token ID")
+					localLog.Error().Str("tokenId", tokenID).Msg("Failed to set integration or connection token ID")
 					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 						"error": "Failed to set integration or connection token ID",
 					})
 				}
 
+				vehicleNode := big.NewInt(dbVin.VehicleTokenID.Int64)
+				if v.settings.EnableMintingWithConnectionTokenID {
+					typedData = v.tr.GetMintSDTypedDataV2(integrationOrConnectionID, vehicleNode)
+				} else {
+					typedData = v.tr.GetMintSDTypedData(integrationOrConnectionID, vehicleNode)
+				}
 			} else {
 				if dbVin.ConnectionStatus.String != kafka.OperationStatusFailed {
 					return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -745,6 +990,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 	statuses := make([]VinStatus, 0, len(params.VinMintingData))
 
 	if len(validVins) > 0 {
+		// A record whose mint job died looks like a mint in progress, which isn't
+		// submitted again: settle it first.
+		v.recoverMints(c.Context(), validVins)
+
 		dbVins, err := v.vs.GetVehiclesByVins(c.Context(), validVins)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -783,14 +1032,28 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 			indexedDbVins[vin.Vin] = vin
 		}
 
+		// Every VIN needs the record its verification made. Creating one here made a
+		// record with no owner and no device definition: its mint failed, and the
+		// record then blocked the VIN for everyone.
+		mintRecords := make([]*dbmodels.Vin, 0, len(validVinsMintingData))
 		for _, mint := range validVinsMintingData {
 			dbVin, ok := indexedDbVins[mint.Vin]
 			if !ok {
-				dbVin = &dbmodels.Vin{
-					Vin:              mint.Vin,
-					OnboardingStatus: onboarding.OnboardingStatusMintSubmitUnknown,
-				}
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": fmt.Sprintf("VIN %s has not been verified for onboarding", mint.Vin),
+				})
 			}
+			mintRecords = append(mintRecords, dbVin)
+		}
+
+		// The job mints to the caller's wallet: only the wallet onboarding the VIN
+		// may submit it.
+		if err := v.requireOnboardingOwner(mintRecords, walletAddress); err != nil {
+			return onboardingOwnerError(c, err)
+		}
+
+		for _, mint := range validVinsMintingData {
+			dbVin := indexedDbVins[mint.Vin]
 
 			var sacd *onboarding.OnboardingSacd
 
@@ -805,7 +1068,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 
 			if v.canSubmitMintingJob(dbVin) {
 				localLog.Debug().Str(logfields.VIN, mint.Vin).Msg("Submitting minting job")
-				_, err = v.riverClient.Insert(c.Context(), onboarding.OnboardingArgs{
+				// A VIN has one mint job queued or working at a time: a second one, from
+				// a double submit say, is skipped, and the VIN reported as queued.
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.OnboardingArgs{
 					VIN:       mint.Vin,
 					TypedData: mint.TypedData,
 					Signature: mint.Signature,
@@ -821,7 +1087,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusMintSubmitFailure),
 					})
 				} else {
-					v.logger.Debug().Str(logfields.VIN, mint.Vin).Msg("minting job submitted")
+					if refused := deadJobSlot(inserted, "mint", mint.Vin, onboarding.MintJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
+					}
+					v.logger.Debug().Str(logfields.VIN, mint.Vin).Bool("queuedAlready", inserted.UniqueSkippedAsDuplicate).Msg("minting job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     mint.Vin,
 						Status:  "Pending",
@@ -837,13 +1106,8 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 				})
 			}
 
-			err = v.vs.InsertOrUpdateVin(c.Context(), dbVin)
-
-			if err != nil {
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-					"error": fmt.Sprintf("Failed to submit verification for mint: %v", mint),
-				})
-			}
+			// The record isn't saved back here: the job just inserted may already be
+			// updating it.
 			localLog.Debug().Str(logfields.VIN, mint.Vin).Msg("Submitted mint for VIN")
 		}
 	}
@@ -851,6 +1115,18 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 	return c.JSON(StatusForVinsResponse{
 		Statuses: statuses,
 	})
+}
+
+// deadJobSlot answers a job insert River skipped as a duplicate of a dead job: one
+// a killed pod left marked running, past deadAfter, its kind's timeout plus slack.
+// Until River's rescuer discards it, it holds the VIN's unique job slot, and
+// nothing would run the new job. It returns the error to answer with, or nil if
+// the job was queued, or one is queued or working already.
+func deadJobSlot(inserted *rivertype.JobInsertResult, what, vin string, deadAfter time.Duration) *fiber.Error {
+	if !inserted.UniqueSkippedAsDuplicate || !onboarding.JobDead(inserted.Job, deadAfter) {
+		return nil
+	}
+	return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("A previous %s of VIN %s is still being settled, retry shortly", what, vin))
 }
 
 func (v *VehicleController) getValidatedMintingData(data *VinTransactionData, _ common.Address) (*VinTransactionData, error) {
@@ -900,6 +1176,12 @@ func (v *VehicleController) getValidatedMintingData(data *VinTransactionData, _ 
 
 func (v *VehicleController) canSubmitMintingJob(record *dbmodels.Vin) bool {
 	if record == nil {
+		return false
+	}
+	// A disconnect or deletion that failed moves on by being submitted again, or
+	// settled against the chain. A mint would mark the record MintSuccess with an
+	// SD that may be burned.
+	if onboarding.IsFailure(record.OnboardingStatus) && record.OnboardingStatus >= onboarding.OnboardingStatusDisconnectSubmitUnknown {
 		return false
 	}
 
@@ -1086,12 +1368,25 @@ func (v *VehicleController) GetDisconnectDataForVins(c *fiber.Ctx) error {
 			fullyConnectedIdentity := identityVehicle.TokenID == dbVin.VehicleTokenID.Int64 && identityVehicle.SyntheticDevice.TokenID == dbVin.SyntheticTokenID.Int64
 
 			if !fullyConnectedIdentity {
+				// The SD may have been burned by a disconnect that didn't record it: the
+				// VIN is disconnected, and needs no disconnect data.
+				settled, err := v.settleBurnedSD(c.Context(), dbVin)
+				if err != nil {
+					localLog.Error().Err(err).Str(logfields.VIN, dbVin.Vin).Msg("Failed to settle the VIN's burned SD")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' SDs",
+					})
+				}
+				if settled {
+					continue
+				}
+
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 					"error": "TokenIDs mismatch",
 				})
 			}
 
-			op, hash, err := v.tr.GetBurnSDByOwnerUserOperationAndHash(walletAddress, big.NewInt(dbVin.SyntheticTokenID.Int64))
+			op, hash, err := v.sdBurns.GetBurnSDByOwnerUserOperationAndHash(walletAddress, big.NewInt(dbVin.SyntheticTokenID.Int64))
 			if err != nil {
 				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 					"error": "Failed to get Burn SD operation data",
@@ -1174,22 +1469,65 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 			indexedDbVins[vin.Vin] = vin
 		}
 
+		// Every VIN needs an onboarded record. Creating one here made a record that
+		// blocked the VIN for everyone.
+		disconnectRecords := make([]*dbmodels.Vin, 0, len(validVinsDisconnectData))
 		for _, disconnect := range validVinsDisconnectData {
 			dbVin, ok := indexedDbVins[disconnect.Vin]
 			if !ok {
-				dbVin = &dbmodels.Vin{
-					Vin:              disconnect.Vin,
-					OnboardingStatus: onboarding.OnboardingStatusDisconnectSubmitUnknown,
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": fmt.Sprintf("VIN %s is not onboarded", disconnect.Vin),
+				})
+			}
+			disconnectRecords = append(disconnectRecords, dbVin)
+		}
+
+		// The job disconnects the VIN from the vendor before it burns the SD, so only
+		// the vehicle's owner may submit it: anyone else could stop its data.
+		if err := v.requireOnboardingOwner(disconnectRecords, walletAddress); err != nil {
+			return onboardingOwnerError(c, err)
+		}
+
+		for _, disconnect := range validVinsDisconnectData {
+			dbVin := indexedDbVins[disconnect.Vin]
+
+			// A disconnect that burned the SD without recording it left the record
+			// short of burned: it's recorded burned, and nothing is submitted.
+			settled, err := v.settleBurnedSD(c.Context(), dbVin)
+			if err != nil {
+				localLog.Error().Err(err).Str(logfields.VIN, disconnect.Vin).Msg("Failed to settle the VIN's burned SD")
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to check the VINs' SDs",
+				})
+			}
+			if settled {
+				statuses = append(statuses, VinStatus{
+					Vin:     disconnect.Vin,
+					Status:  onboarding.GetDisconnectStatus(dbVin.OnboardingStatus),
+					Details: onboarding.GetDetailedStatus(dbVin.OnboardingStatus),
+				})
+				continue
+			}
+
+			submit := v.canSubmitDisconnectJob(dbVin)
+			if !submit {
+				submit, err = v.interruptedDisconnect(c.Context(), dbVin)
+				if err != nil {
+					localLog.Error().Err(err).Str(logfields.VIN, disconnect.Vin).Msg("Failed to check the VIN's disconnect")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' SDs",
+					})
 				}
 			}
 
-			if v.canSubmitDisconnectJob(dbVin) {
+			if submit {
 				localLog.Debug().Str(logfields.VIN, disconnect.Vin).Msg("Submitting disconnect job")
 
 				op := disconnect.UserOperation
 				op.Signature = disconnect.Signature
 
-				_, err = v.riverClient.Insert(c.Context(), onboarding.DisconnectArgs{
+				var inserted *rivertype.JobInsertResult
+				inserted, err = v.riverClient.Insert(c.Context(), onboarding.DisconnectArgs{
 					VIN:           disconnect.Vin,
 					UserOperation: disconnect.UserOperation,
 				}, nil)
@@ -1202,6 +1540,9 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 						Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusDisconnectSubmitFailure),
 					})
 				} else {
+					if refused := deadJobSlot(inserted, "disconnect", disconnect.Vin, onboarding.BurnJobDeadAfter); refused != nil {
+						return c.Status(refused.Code).JSON(fiber.Map{"error": refused.Message})
+					}
 					v.logger.Debug().Str(logfields.VIN, disconnect.Vin).Msg("disconnect job submitted")
 					statuses = append(statuses, VinStatus{
 						Vin:     disconnect.Vin,
@@ -1218,13 +1559,8 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 				})
 			}
 
-			err = v.vs.InsertOrUpdateVin(c.Context(), dbVin)
-
-			if err != nil {
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-					"error": fmt.Sprintf("Failed to submit disconnect: %v", disconnect),
-				})
-			}
+			// The record isn't saved back here: the job just inserted may already be
+			// updating it.
 			localLog.Debug().Str(logfields.VIN, disconnect.Vin).Msg("Submitted disconnect for VIN")
 		}
 	}

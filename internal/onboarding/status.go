@@ -145,8 +145,23 @@ func IsDisconnectFailed(status int) bool {
 	return status == OnboardingStatusDisconnectSubmitFailure || status == OnboardingStatusBurnSDFailure || status == OnboardingStatusDisconnectFailure
 }
 
+// IsDisconnectedOrBurned reports whether a disconnect or deletion moved the record
+// past its mint, or is moving it: its vendor disconnected, or its SD or vehicle
+// burned. A failed one didn't.
+func IsDisconnectedOrBurned(status int) bool {
+	return status >= OnboardingStatusDisconnectSubmitUnknown && !IsFailure(status)
+}
+
+// IsSettled reports whether no job is working on a record in the status: its mint
+// succeeded, its SD was burned, or its last step failed.
+func IsSettled(status int) bool {
+	return status == OnboardingStatusMintSuccess || status == OnboardingStatusBurnSDSuccess || IsFailure(status)
+}
+
+// IsBurnPending reports whether a deletion is in progress: a failed one isn't, and
+// can be submitted again.
 func IsBurnPending(status int) bool {
-	return status > OnboardingStatusDeleteSubmitUnknown && status < OnboardingStatusBurnVehicleSuccess
+	return status > OnboardingStatusDeleteSubmitUnknown && status < OnboardingStatusBurnVehicleSuccess && !IsFailure(status)
 }
 
 func GetVerificationStatus(status int) string {

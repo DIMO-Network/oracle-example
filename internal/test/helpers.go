@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	"github.com/DIMO-Network/shared/pkg/db"
-	"github.com/docker/go-connections/nat"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/moby/moby/api/types/network"
 	"github.com/pkg/errors"
 	"github.com/pressly/goose/v3"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -24,41 +25,16 @@ const testDbName = "oracle_example"
 
 // StartContainerDatabase starts postgres container with default test settings, and migrates the db. Caller must terminate container.
 func StartContainerDatabase(ctx context.Context, t *testing.T, migrationsDirRelPath string) (db.Store, testcontainers.Container, config.Settings) {
-	settings := GetTestDbSettings()
-	pgPort := "5432/tcp"
-	dbURL := func(_ string, port nat.Port) string {
-		return fmt.Sprintf("postgres://%s:%s@localhost:%s/%s?sslmode=disable", settings.DB.User, settings.DB.Password, port.Port(), settings.DB.Name)
-	}
-	cr := testcontainers.ContainerRequest{
-		Image:        "postgres:16.6-alpine",
-		Env:          map[string]string{"POSTGRES_USER": settings.DB.User, "POSTGRES_PASSWORD": settings.DB.Password, "POSTGRES_DB": settings.DB.Name},
-		ExposedPorts: []string{pgPort},
-		Cmd:          []string{"postgres", "-c", "fsync=off"},
-		WaitingFor:   wait.ForSQL(nat.Port(pgPort), "postgres", dbURL),
-	}
+	pgContainer, settings := StartEmptyContainerDatabase(ctx, t)
+	mappedPort := settings.DB.Port
 
-	pgContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: cr,
-		Started:          true,
-	})
-	if err != nil {
-		return handleContainerStartErr(ctx, err, pgContainer, settings, t)
-	}
-	mappedPort, err := pgContainer.MappedPort(ctx, nat.Port(pgPort))
-	if err != nil {
-		return handleContainerStartErr(ctx, errors.Wrap(err, "failed to get container external port"), pgContainer, settings, t)
-	}
-	fmt.Printf("postgres container session %s ready and running at port: %s \n", pgContainer.SessionID(), mappedPort)
-	//defer pgContainer.Terminate(ctx) // this should be done by the caller
-
-	settings.DB.Port = mappedPort.Port()
 	pdb := db.NewDbConnectionForTest(ctx, &settings.DB, false)
 	for !pdb.IsReady() {
 		time.Sleep(500 * time.Millisecond)
 	}
 	// can't connect to db, dsn=user=postgres password=postgres dbname=ingest_compass_iot host=localhost port=49395 sslmode=disable search_path=ingest_compass_iot, err=EOF
 	// error happens when calling here
-	_, err = pdb.DBS().Writer.Exec(fmt.Sprintf(`
+	_, err := pdb.DBS().Writer.Exec(fmt.Sprintf(`
 		grant usage on schema public to public;
 		grant create on schema public to public;
 		CREATE SCHEMA IF NOT EXISTS %s;
@@ -67,7 +43,7 @@ func StartContainerDatabase(ctx context.Context, t *testing.T, migrationsDirRelP
 		`, testDbName, testDbName, testDbName))
 	if err != nil {
 		return handleContainerStartErr(ctx, errors.Wrapf(err, "failed to apply schema. session: %s, port: %s",
-			pgContainer.SessionID(), mappedPort.Port()), pgContainer, settings, t)
+			pgContainer.SessionID(), mappedPort), pgContainer, settings, t)
 	}
 	// add truncate tables func
 	_, err = pdb.DBS().Writer.Exec(fmt.Sprintf(`
@@ -93,6 +69,43 @@ $$ LANGUAGE plpgsql;
 	}
 
 	return pdb, pgContainer, settings
+}
+
+// StartEmptyContainerDatabase starts postgres container with default test settings
+// and nothing in it, and returns its settings. Caller must terminate container.
+func StartEmptyContainerDatabase(ctx context.Context, t *testing.T) (testcontainers.Container, config.Settings) {
+	settings := GetTestDbSettings()
+	pgPort := "5432/tcp"
+	dbURL := func(_ string, port network.Port) string {
+		return fmt.Sprintf("postgres://%s:%s@localhost:%d/%s?sslmode=disable", settings.DB.User, settings.DB.Password, port.Num(), settings.DB.Name)
+	}
+	cr := testcontainers.ContainerRequest{
+		Image:        "postgres:16.6-alpine",
+		Env:          map[string]string{"POSTGRES_USER": settings.DB.User, "POSTGRES_PASSWORD": settings.DB.Password, "POSTGRES_DB": settings.DB.Name},
+		ExposedPorts: []string{pgPort},
+		Cmd:          []string{"postgres", "-c", "fsync=off"},
+		WaitingFor:   wait.ForSQL(pgPort, "postgres", dbURL),
+	}
+
+	pgContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: cr,
+		Started:          true,
+	})
+	if err != nil {
+		_, c, _ := handleContainerStartErr(ctx, err, pgContainer, settings, t)
+		return c, settings
+	}
+	mappedPort, err := pgContainer.MappedPort(ctx, pgPort)
+	if err != nil {
+		_, c, _ := handleContainerStartErr(ctx, errors.Wrap(err, "failed to get container external port"), pgContainer, settings, t)
+		return c, settings
+	}
+	fmt.Printf("postgres container session %s ready and running at port: %s \n", pgContainer.SessionID(), mappedPort)
+	//defer pgContainer.Terminate(ctx) // this should be done by the caller
+
+	settings.DB.Port = mappedPort.Port()
+
+	return pgContainer, settings
 }
 
 func handleContainerStartErr(ctx context.Context, err error, container testcontainers.Container, settings config.Settings, t *testing.T) (db.Store, testcontainers.Container, config.Settings) {
@@ -133,7 +146,8 @@ func TruncateTables(db *sql.DB, t *testing.T) {
 	}
 }
 
-// AuthInjectorTestHandler injects fake jwt with sub
+// AuthInjectorTestHandler injects fake jwt with sub, and with an address, the
+// wallet the access middleware puts in the context.
 func AuthInjectorTestHandler(userID string, userEthAddr *common.Address) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		claims := jwt.MapClaims{
@@ -142,6 +156,7 @@ func AuthInjectorTestHandler(userID string, userEthAddr *common.Address) fiber.H
 		}
 		if userEthAddr != nil {
 			claims["ethereum_address"] = userEthAddr.Hex()
+			c.Locals("wallet", *userEthAddr)
 		}
 		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 
@@ -150,8 +165,10 @@ func AuthInjectorTestHandler(userID string, userEthAddr *common.Address) fiber.H
 	}
 }
 
+// BuildRequest builds a JSON test request. It sets a Host header, which fasthttp
+// requires and http.NewRequest leaves out for a relative URL.
 func BuildRequest(method, url, body string) *http.Request {
-	req, _ := http.NewRequest(
+	req := httptest.NewRequest(
 		method,
 		url,
 		strings.NewReader(body),

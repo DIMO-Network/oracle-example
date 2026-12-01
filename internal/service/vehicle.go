@@ -7,6 +7,7 @@ import (
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/models"
 	"github.com/DIMO-Network/shared/pkg/db"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/friendsofgo/errors"
 	"github.com/rs/zerolog"
 	"github.com/volatiletech/null/v8"
@@ -233,32 +234,155 @@ func (ds *Vehicle) InsertVinToDB(ctx context.Context, vin *dbmodels.Vin) error {
 	return nil
 }
 
-// InsertOrUpdateVin inserts a new VIN record into the database.
-func (ds *Vehicle) InsertOrUpdateVin(ctx context.Context, vin *dbmodels.Vin) error {
-	tx, err := ds.pdb.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+// AttachVehicle records a vehicle minted elsewhere for the VIN: its token ID, and
+// the SD and device definition given, if the record is still as the caller read
+// it (its owner and status) and has no vehicle and no SD wallet index, so nothing
+// is minted or held for a mint for it. It reports whether it did.
+func (ds *Vehicle) AttachVehicle(ctx context.Context, vin *dbmodels.Vin, vehicleTokenID int64, syntheticTokenID null.Int64, deviceDefinitionID null.String) (bool, error) {
+	attached, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.VehicleTokenID.IsNull(),
+		dbmodels.VinWhere.WalletIndex.IsNull(),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.VehicleTokenID:     null.Int64From(vehicleTokenID),
+		dbmodels.VinColumns.SyntheticTokenID:   syntheticTokenID,
+		dbmodels.VinColumns.DeviceDefinitionID: deviceDefinitionID,
+	})
 	if err != nil {
-		ds.logger.Error().Err(err).Msgf("Failed to begin transaction for vehicle %s", vin.Vin)
-		return err
+		return false, fmt.Errorf("failed to attach vehicle to VIN record: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
-				ds.logger.Error().Err(rbErr).Msgf("InsertVinToDB: Failed to rollback transaction for vehicle %s", vin.Vin)
-			}
-		}
-	}()
+	if attached != 1 {
+		return false, nil
+	}
 
-	err = vin.Upsert(ctx, tx, true, []string{"vin"}, boil.Infer(), boil.Infer())
+	vin.VehicleTokenID = null.Int64From(vehicleTokenID)
+	vin.SyntheticTokenID = syntheticTokenID
+	vin.DeviceDefinitionID = deviceDefinitionID
+	return true, nil
+}
+
+// UpdateVehicleIdentity saves the SD and device definition of the record's vehicle,
+// if the record is still minted as the caller read it: at MintSuccess, with its
+// owner and vehicle. It reports whether it did.
+func (ds *Vehicle) UpdateVehicleIdentity(ctx context.Context, vin *dbmodels.Vin) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.VehicleTokenID.EQ(vin.VehicleTokenID),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.SyntheticTokenID:   vin.SyntheticTokenID,
+		dbmodels.VinColumns.DeviceDefinitionID: vin.DeviceDefinitionID,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to insert VIN record: %v", err)
+		return false, fmt.Errorf("failed to update VIN record: %w", err)
+	}
+	return updated == 1, nil
+}
+
+// GetVinsByOnboardingStatusRange retrieves the VIN records whose onboarding status
+// is in the range.
+func (ds *Vehicle) GetVinsByOnboardingStatusRange(ctx context.Context, minStatus, maxStatus int) (dbmodels.VinSlice, error) {
+	vins, err := dbmodels.Vins(
+		dbmodels.VinWhere.OnboardingStatus.GTE(minStatus),
+		dbmodels.VinWhere.OnboardingStatus.LTE(maxStatus),
+	).All(ctx, ds.pdb.DBS().Writer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get VINs by onboarding status: %w", err)
+	}
+	return vins, nil
+}
+
+// UpdateVinIfStatus saves the record's onboarding status and token IDs if its status
+// in the database is still the given one, and reports whether it did. Its SD wallet
+// index is left alone: a mint job may be setting it.
+func (ds *Vehicle) UpdateVinIfStatus(ctx context.Context, vin *dbmodels.Vin, status int) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(status),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: vin.OnboardingStatus,
+		dbmodels.VinColumns.VehicleTokenID:   vin.VehicleTokenID,
+		dbmodels.VinColumns.SyntheticTokenID: vin.SyntheticTokenID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to update VIN record: %w", err)
+	}
+	return updated == 1, nil
+}
+
+// RestartVinIfStatus moves the VIN's record to toStatus with its vehicle and SD
+// token IDs and its SD wallet index cleared, so the next mint makes a new vehicle
+// and SD, if its status in the database is still fromStatus. It reports whether it
+// did.
+func (ds *Vehicle) RestartVinIfStatus(ctx context.Context, vin string, fromStatus, toStatus int) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(fromStatus),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: toStatus,
+		dbmodels.VinColumns.VehicleTokenID:   null.Int64{},
+		dbmodels.VinColumns.SyntheticTokenID: null.Int64{},
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to restart VIN record: %w", err)
+	}
+	return updated == 1, nil
+}
+
+// ClaimVin binds the VIN's onboarding to the owner and moves it to status, so the
+// owner verifies it again, if the record is still as the caller read it (its
+// owner, status and SD wallet index) and no vehicle is minted for it. An SD wallet
+// index the record held for a failed mint is let go: the caller checked that no
+// mint sent with it is going to land. It reports whether it did.
+//
+// It's one conditional update of the record's row, so it's atomic with a mint
+// job's saves, which lock the row and check its owner: whichever lands second
+// finds the record changed.
+func (ds *Vehicle) ClaimVin(ctx context.Context, vin *dbmodels.Vin, owner common.Address, status int) (bool, error) {
+	claimed, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.VehicleTokenID.IsNull(),
+		dbmodels.VinWhere.WalletIndex.EQ(vin.WalletIndex),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OwnerAddress:     null.StringFrom(owner.Hex()),
+		dbmodels.VinColumns.OnboardingStatus: status,
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to claim VIN record: %w", err)
+	}
+	if claimed != 1 {
+		return false, nil
 	}
 
-	if err := tx.Commit(); err != nil {
-		ds.logger.Error().Err(err).Msgf("Failed to commit transaction for vehicle %s", vin.Vin)
-		return err
-	}
+	vin.OwnerAddress = null.StringFrom(owner.Hex())
+	vin.OnboardingStatus = status
+	vin.WalletIndex = null.Int64{}
+	return true, nil
+}
 
-	return nil
+// SettleBurnedSD records the VIN's SD as burned: BurnSDSuccess, with its SD and SD
+// wallet index cleared, if its status in the database is still fromStatus. It
+// reports whether it did.
+func (ds *Vehicle) SettleBurnedSD(ctx context.Context, vin string, fromStatus, burnedStatus int) (bool, error) {
+	settled, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(fromStatus),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: burnedStatus,
+		dbmodels.VinColumns.SyntheticTokenID: null.Int64{},
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to settle the burned SD of VIN %s: %w", vin, err)
+	}
+	return settled == 1, nil
 }
 
 // UpdateEnrollmentStatus updates the enrollment status and external ID of a VIN record.
