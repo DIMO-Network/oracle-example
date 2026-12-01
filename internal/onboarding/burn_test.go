@@ -12,7 +12,9 @@ import (
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
 	"github.com/DIMO-Network/go-zerodev"
+	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
+	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/shared/pkg/db"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/riverqueue/river"
@@ -282,11 +284,19 @@ func TestStaleBurnJobKeepsTheBurn(t *testing.T) {
 	})
 }
 
-// sdChain is the chain as an SD lookup sees it: the SDs in it are minted.
-type sdChain map[int64]bool
+// sdChain is the chain as an SD lookup sees it: the SDs in sds are minted, and the
+// registry has the SDs in addresses by their address.
+type sdChain struct {
+	sds       map[int64]bool
+	addresses map[common.Address]int64
+}
 
-func (c sdChain) SDOnChain(_ context.Context, sdTokenID int64, _ *common.Address) (bool, error) {
-	return c[sdTokenID], nil
+func (c sdChain) SyntheticDeviceIDByAddress(_ context.Context, sdAddress common.Address) (int64, error) {
+	return c.addresses[sdAddress], nil
+}
+
+func (c sdChain) SyntheticDeviceExists(_ context.Context, sdTokenID int64) (bool, error) {
+	return c.sds[sdTokenID], nil
 }
 
 // TestFailedBurnSettlesAgainstTheChain: a disconnect whose SD burn landed, but
@@ -314,7 +324,7 @@ func TestFailedBurnSettlesAgainstTheChain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			insertRecord(t, pdb, connectedRecord(tc.vin, tc.vehicle))
 			sd := tc.vehicle + 1000
-			w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tc.tr, chain: sdChain{sd: tc.sdOnChain}, vendor: &fakeVendor{}}
+			w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tc.tr, chain: sdChain{sds: map[int64]bool{sd: tc.sdOnChain}}, vendor: &fakeVendor{}}
 
 			err := w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: tc.vin}})
 
@@ -356,4 +366,38 @@ func TestInterruptedDisconnectRunsAgain(t *testing.T) {
 	require.Equal(t, OnboardingStatusBurnSDSuccess, saved.OnboardingStatus)
 	require.False(t, saved.SyntheticTokenID.Valid)
 	require.False(t, saved.WalletIndex.Valid)
+}
+
+// TestSDBurnedReadsTheAddressThenTheNFT: whether a record's SD was burned was read
+// from the registry's SD for its wallet index's address, which reported the SD
+// burned when the address had none, and failed when the address had another SD,
+// though the index may not be the SD's: one minted elsewhere, say. Only an address
+// with the record's SD settles it now; otherwise the SD's NFT does.
+func TestSDBurnedReadsTheAddressThenTheNFT(t *testing.T) {
+	ctx := context.Background()
+	wallets := service.NewSDWalletsService(ctx, zerolog.Nop(), config.Settings{SDWalletsSeed: sdWalletsSeed})
+	sdAddress, err := wallets.GetAddress(5)
+	require.NoError(t, err)
+	record := &dbmodels.Vin{Vin: "ABCDEFG1234560051", SyntheticTokenID: null.Int64From(700), WalletIndex: null.Int64From(5)}
+
+	testCases := []struct {
+		name      string
+		addressSD int64
+		nftExists bool
+		burned    bool
+	}{
+		{name: "the address has the record's SD", addressSD: 700, burned: false},
+		{name: "the address has no SD, and the NFT exists", addressSD: 0, nftExists: true, burned: false},
+		{name: "the address has no SD, and the NFT is gone", addressSD: 0, burned: true},
+		{name: "the address has another SD, and the NFT exists", addressSD: 701, nftExists: true, burned: false},
+		{name: "the address has another SD, and the NFT is gone", addressSD: 701, burned: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := sdChain{sds: map[int64]bool{700: tc.nftExists}, addresses: map[common.Address]int64{sdAddress: tc.addressSD}}
+			burned, err := SDBurned(ctx, chain, wallets, record)
+			require.NoError(t, err)
+			require.Equal(t, tc.burned, burned)
+		})
+	}
 }

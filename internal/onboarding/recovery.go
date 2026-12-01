@@ -149,32 +149,41 @@ type VehicleLookup interface {
 	VehicleExists(ctx context.Context, vehicleTokenID int64) (bool, error)
 }
 
-// SDLookup tells whether a synthetic device is still on chain.
+// SDLookup reads synthetic devices from chain.
 type SDLookup interface {
-	// SDOnChain reports whether the SD is still minted: whether the registry still
-	// maps its address, if given, to an SD, and its NFT still exists. A burned SD
-	// does neither.
-	SDOnChain(ctx context.Context, sdTokenID int64, sdAddress *common.Address) (bool, error)
+	// SyntheticDeviceIDByAddress returns the SD the registry has with the address,
+	// or 0 if none: a burn deletes its SD's address.
+	SyntheticDeviceIDByAddress(ctx context.Context, sdAddress common.Address) (int64, error)
+	// SyntheticDeviceExists reports whether the SD's NFT exists: not once it's
+	// burned.
+	SyntheticDeviceExists(ctx context.Context, sdTokenID int64) (bool, error)
 }
 
 // SDBurned reports whether the record's SD is gone from chain. The registry is
-// asked for the SD with its SD wallet index's address, as mint recovery does, and
-// the SD's NFT is looked up. wallets may be nil, for an SD looked up by its NFT
-// only.
+// asked for the SD with its SD wallet index's address, as mint recovery does: if
+// that's the record's SD, it's on chain. If the address has no SD, or another
+// one, the SD was burned, or the index isn't the SD's (one minted elsewhere, say):
+// the SD's NFT tells. wallets may be nil, for an SD looked up by its NFT only.
 func SDBurned(ctx context.Context, lookup SDLookup, wallets service.SDWalletsAPI, record *dbmodels.Vin) (bool, error) {
-	var sdAddress *common.Address
+	sdTokenID := record.SyntheticTokenID.Int64
 	if record.WalletIndex.Valid && wallets != nil {
-		address, err := wallets.GetAddress(uint32(record.WalletIndex.Int64))
+		sdAddress, err := wallets.GetAddress(uint32(record.WalletIndex.Int64))
 		if err != nil {
 			return false, fmt.Errorf("failed to get the SD address of wallet index %d: %w", record.WalletIndex.Int64, err)
 		}
-		sdAddress = &address
+		id, err := lookup.SyntheticDeviceIDByAddress(ctx, sdAddress)
+		if err != nil {
+			return false, err
+		}
+		if id == sdTokenID {
+			return false, nil
+		}
 	}
-	onChain, err := lookup.SDOnChain(ctx, record.SyntheticTokenID.Int64, sdAddress)
+	exists, err := lookup.SyntheticDeviceExists(ctx, sdTokenID)
 	if err != nil {
 		return false, err
 	}
-	return !onChain, nil
+	return !exists, nil
 }
 
 type registryMintLookup struct {
@@ -217,24 +226,19 @@ func newRegistryMintLookup(tr *transactions.Client) *registryMintLookup {
 	}
 }
 
-func (l *registryMintLookup) SDOnChain(ctx context.Context, sdTokenID int64, sdAddress *common.Address) (bool, error) {
-	if sdAddress != nil {
-		out, err := l.call(ctx, l.registry.PackGetSyntheticDeviceIdByAddress(*sdAddress))
-		if err != nil {
-			return false, fmt.Errorf("failed to look up the SD with address %s: %w", sdAddress.Hex(), err)
-		}
-		id, err := l.registry.UnpackGetSyntheticDeviceIdByAddress(out)
-		if err != nil {
-			return false, fmt.Errorf("failed to read the SD with address %s: %w", sdAddress.Hex(), err)
-		}
-		if id.Sign() == 0 {
-			return false, nil
-		}
-		if id.Int64() != sdTokenID {
-			return false, fmt.Errorf("SD address %s is SD %s's, not SD %d's", sdAddress.Hex(), id, sdTokenID)
-		}
+func (l *registryMintLookup) SyntheticDeviceIDByAddress(ctx context.Context, sdAddress common.Address) (int64, error) {
+	out, err := l.call(ctx, l.registry.PackGetSyntheticDeviceIdByAddress(sdAddress))
+	if err != nil {
+		return 0, fmt.Errorf("failed to look up the SD with address %s: %w", sdAddress.Hex(), err)
 	}
+	id, err := l.registry.UnpackGetSyntheticDeviceIdByAddress(out)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read the SD with address %s: %w", sdAddress.Hex(), err)
+	}
+	return id.Int64(), nil
+}
 
+func (l *registryMintLookup) SyntheticDeviceExists(ctx context.Context, sdTokenID int64) (bool, error) {
 	out, err := l.chain.CallContract(ctx, ethereum.CallMsg{To: &l.syntheticDeviceIDAddress, Data: l.syntheticDeviceID.PackExists(big.NewInt(sdTokenID))}, (*big.Int)(nil))
 	if err != nil {
 		return false, fmt.Errorf("failed to look up SD %d: %w", sdTokenID, err)

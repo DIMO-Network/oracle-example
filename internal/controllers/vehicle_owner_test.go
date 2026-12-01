@@ -727,10 +727,15 @@ func (s *VehicleControllerTestSuite) TestBurnJobsAreUniquePerVIN() {
 	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1)
 }
 
-// chainSDs is the chain as an SD lookup sees it: the SDs in it are minted.
+// chainSDs is the chain as an SD lookup sees it: the SDs in it are minted. It has
+// no SD addresses, so SDs are looked up by their NFT.
 type chainSDs map[int64]bool
 
-func (c chainSDs) SDOnChain(_ context.Context, sdTokenID int64, _ *common.Address) (bool, error) {
+func (c chainSDs) SyntheticDeviceIDByAddress(context.Context, common.Address) (int64, error) {
+	return 0, nil
+}
+
+func (c chainSDs) SyntheticDeviceExists(_ context.Context, sdTokenID int64) (bool, error) {
 	return c[sdTokenID], nil
 }
 
