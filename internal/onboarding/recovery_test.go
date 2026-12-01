@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"testing"
 
+	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/shared/pkg/db"
 	"github.com/riverqueue/river"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"github.com/volatiletech/null/v8"
+	"github.com/volatiletech/sqlboiler/v4/boil"
 )
 
 // TestNextSDWalletIndexUsesTheWriter: the next SD wallet index was taken on the
@@ -61,4 +63,20 @@ func (j *timeoutJobs) JobList(context.Context, *river.JobListParams) (*river.Job
 	j.calls++
 	j.cancel()
 	return &river.JobListResult{}, nil
+}
+
+// TestWalletIndexIsUnique: an SD wallet index is a mint's idempotency key, since
+// the registry mints its SD address once. Nothing stopped two VINs from holding the
+// same index, and only one of them could have minted.
+func TestWalletIndexIsUnique(t *testing.T) {
+	pdb, _ := startTestDatabase(t)
+	ctx := context.Background()
+
+	insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234500901", WalletIndex: null.Int64From(7)})
+	second := &dbmodels.Vin{Vin: "ABCDEFG1234500902", WalletIndex: null.Int64From(7)}
+	require.ErrorContains(t, second.Insert(ctx, pdb.DBS().Writer, boil.Infer()), "vins_wallet_index_unique")
+
+	// Records without an index are many.
+	insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234500903"})
+	insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234500904"})
 }
