@@ -1,6 +1,7 @@
 package onboarding
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -8,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DIMO-Network/go-zerodev"
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 )
@@ -58,6 +61,14 @@ func TestRPCCallsTimeOut(t *testing.T) {
 		"bundler": func() error {
 			_, err := tr.ZerodevClient.BundlerClient.GetUserOperationGasPrice()
 			return err
+		},
+		"paymaster": func() error {
+			_, err := tr.ZerodevClient.PaymasterClient.SponsorUserOperation(&zerodev.UserOperation{})
+			return err
+		},
+		"signer": func() error {
+			var chainID hexutil.Big
+			return tr.ZerodevSigner.Client.CallContext(context.Background(), &chainID, "eth_chainId")
 		},
 	}
 	for name, call := range calls {
