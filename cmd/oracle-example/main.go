@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -46,8 +47,7 @@ func main() {
 	zerolog.SetGlobalLevel(logLevel)
 	logger = logger.Level(logLevel)
 
-	// new context that cancels on program interrupt
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := shutdownContext()
 	defer cancel()
 	// connect to DB and make sure it is available in reasonable time
 	pdb := db.NewDbConnectionFromSettings(ctx, &settings.DB, true)
@@ -141,6 +141,13 @@ func main() {
 		logger.Fatal().Err(err).Msg("Server failed.")
 	}
 	logger.Info().Msg("Server stopped.")
+}
+
+// shutdownContext is cancelled when the app is asked to stop, so it stops River
+// and the servers gracefully: on SIGTERM, which Kubernetes sends to stop a pod, or
+// on an interrupt.
+func shutdownContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 func runFiber(ctx context.Context, fiberApp *fiber.App, addr string, group *errgroup.Group) {
