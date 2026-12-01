@@ -7,6 +7,7 @@ import (
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
 	"github.com/DIMO-Network/go-zerodev"
+	"github.com/DIMO-Network/go-zerodev/account"
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/service"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 	signer "github.com/ethereum/go-ethereum/signer/core/apitypes"
 	"github.com/friendsofgo/errors"
 	"github.com/riverqueue/river"
@@ -24,6 +26,8 @@ import (
 	"github.com/volatiletech/sqlboiler/v4/queries"
 	"github.com/volatiletech/sqlboiler/v4/queries/qm"
 	"math/big"
+	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -76,8 +80,80 @@ func NewTransactionsClient(settings *config.Settings) (*transactions.Client, err
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create transactions client")
 	}
+	if err := boundRPCCalls(transactionsClient, rpcTimeout); err != nil {
+		return nil, errors.Wrap(err, "failed to create transactions client")
+	}
 
 	return transactionsClient, nil
+}
+
+// rpcTimeout bounds each call to the RPC node, the bundler and the paymaster.
+// go-zerodev makes its calls with context.Background(), over go-ethereum HTTP
+// clients that have no timeout, so a node that stopped answering hung a mint's
+// send for good: past River's job timeout and its rescuer, after which mint
+// recovery and the SD wallet index cool-down take the mint for dead.
+var rpcTimeout = 60 * time.Second
+
+// boundRPCCalls rebuilds the transactions client's go-zerodev client on RPC
+// clients whose every call is bounded by timeout. go-zerodev dials its own
+// clients and takes no HTTP client, so the client is rebuilt from its exported
+// parts the way zerodev.NewClient builds it, keeping its receipt polling.
+func boundRPCCalls(tr *transactions.Client, timeout time.Duration) error {
+	config := tr.Config
+	httpClient := &http.Client{Timeout: timeout}
+	dial := func(endpoint *url.URL) (*rpc.Client, error) {
+		return rpc.DialOptions(context.Background(), endpoint.String(), rpc.WithHTTPClient(httpClient))
+	}
+
+	network, err := dial(config.RpcURL)
+	if err != nil {
+		return fmt.Errorf("failed to connect to RPC: %w", err)
+	}
+	paymaster, err := dial(config.PaymasterURL)
+	if err != nil {
+		return fmt.Errorf("failed to connect to Paymaster: %w", err)
+	}
+	bundler, err := dial(config.BundlerURL)
+	if err != nil {
+		return fmt.Errorf("failed to connect to Bundler: %w", err)
+	}
+	entryPoint, err := zerodev.NewEntrypoint07(network, config.ChainID)
+	if err != nil {
+		return fmt.Errorf("failed to initialize entrypoint: %w", err)
+	}
+	paymasterClient, err := zerodev.NewPaymasterClient(paymaster, entryPoint, config.ChainID)
+	if err != nil {
+		return fmt.Errorf("failed to initialize paymaster client: %w", err)
+	}
+	bundlerClient, err := zerodev.NewBundlerClient(bundler, entryPoint, config.ChainID)
+	if err != nil {
+		return fmt.Errorf("failed to initialize bundler client: %w", err)
+	}
+	signer, err := account.NewSmartAccountPrivateKeySigner(network, config.AccountAddress, config.AccountPK)
+	if err != nil {
+		return fmt.Errorf("failed to initialize signer: %w", err)
+	}
+
+	unbounded := tr.ZerodevClient
+	bounded := &zerodev.Client{
+		Signer:                signer,
+		EntryPoint:            entryPoint,
+		PaymasterClient:       paymasterClient,
+		BundlerClient:         bundlerClient,
+		ChainID:               config.ChainID,
+		ReceiptPollingDelay:   unbounded.ReceiptPollingDelay,
+		ReceiptPollingRetries: unbounded.ReceiptPollingRetries,
+	}
+	bounded.RpcClients.Network = network
+	bounded.RpcClients.Paymaster = paymaster
+	bounded.RpcClients.Bundler = bundler
+
+	tr.ZerodevClient = bounded
+	tr.ZerodevSigner = signer
+	unbounded.RpcClients.Network.Close()
+	unbounded.RpcClients.Paymaster.Close()
+	unbounded.RpcClients.Bundler.Close()
+	return nil
 }
 
 type OnboardingSacd struct {
