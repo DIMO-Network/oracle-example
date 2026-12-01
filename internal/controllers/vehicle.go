@@ -547,6 +547,8 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 
 		for _, item := range verifications {
 			vin, dbVin := item.vin, item.record
+			// Per VIN: a job that failed to queue for an earlier VIN must not fail this one.
+			var err error
 			if !item.submit {
 				v.logger.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Skipping VIN verification job submission")
 				vinStatuses = append(vinStatuses, VinStatus{
