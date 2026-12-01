@@ -19,18 +19,23 @@ import (
 )
 
 type DisconnectArgs struct {
-	VIN           string                 `json:"vin"`
+	VIN           string                 `json:"vin" river:"unique"`
 	UserOperation *zerodev.UserOperation `json:"userOperation"`
 }
 
 func (a DisconnectArgs) Kind() string {
 	return "disconnect"
 }
+
+// InsertOpts: a burn runs once, and a VIN has one disconnect job queued or
+// working at a time. A second one, from a double submit say, is skipped as a
+// duplicate: it would read the record before the first burned, and write it back.
 func (a DisconnectArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		MaxAttempts: 1,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: false,
+			ByArgs:  true,
+			ByState: liveJobStates,
 		},
 	}
 }
@@ -117,10 +122,13 @@ func (w *DisconnectWorker) GetVinRecord(ctx context.Context, vinToSearch string)
 func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (_ *dbmodels.Vin, err error) {
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Disconnecting from vendor")
 
+	// The record is saved only while it's still at the status the job read.
+	from := record.OnboardingStatus
+
 	// make sure we save status update; a failed save fails the job, unless it
 	// failed already
 	defer (func() {
-		if saveErr := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)); err == nil {
+		if saveErr := w.update(ctx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)); err == nil {
 			err = saveErr
 		}
 	})()
@@ -137,7 +145,7 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 
 		record.DisconnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.ConnectionStatus = null.String{String: "", Valid: false}
-		err = w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
+		err = w.update(ctx, record, from, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update disconnection status")
 			record.OnboardingStatus = OnboardingStatusDisconnectFailure
@@ -149,7 +157,7 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 		w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Vendor connection is disabled, skipping")
 		record.DisconnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.ConnectionStatus = null.String{String: "", Valid: false}
-		err := w.update(ctx, record, args, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
+		err := w.update(ctx, record, from, boil.Whitelist(dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus))
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update disconnection status")
 			record.OnboardingStatus = OnboardingStatusDisconnectFailure
@@ -163,13 +171,16 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 }
 
 func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs) (_ *dbmodels.Vin, err error) {
+	// The record is saved only while it's still at the status the job last saved.
+	from := record.OnboardingStatus
+
 	// make sure we save status update, even once River has cancelled the job: a
 	// burn it sent must be recorded. A failed save fails the job, unless it failed
 	// already.
 	defer (func() {
 		saveCtx, cancel := saveContext(ctx)
 		defer cancel()
-		if saveErr := w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex)); err == nil {
+		if saveErr := w.update(saveCtx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.WalletIndex)); err == nil {
 			err = saveErr
 		}
 	})()
@@ -204,13 +215,8 @@ func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels
 	return record, nil
 }
 
-func (w *DisconnectWorker) update(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs, columns boil.Columns) error {
-	if _, err := record.Update(ctx, w.dbs.DBS().Writer, columns); err != nil {
-		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
-		return fmt.Errorf("failed to update VIN record: %w", err)
-	}
-
-	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
-
-	return nil
+// update saves the record's columns if its status in the database is still from,
+// the status the job read or last saved.
+func (w *DisconnectWorker) update(ctx context.Context, record *dbmodels.Vin, from int, columns boil.Columns) error {
+	return updateIfStatus(ctx, w.dbs, w.logger, record, from, columns)
 }

@@ -25,14 +25,24 @@ import (
 // no burn event.
 var errNoBurnResult = errors.New("no result found")
 
-// burnTransactor sends burns. Their results can't be read if resultErr is set.
+// burnTransactor sends burns. onSend, if set, runs as a burn is sent, which then
+// fails with sendErr if that's set. Their results can't be read if resultErr is
+// set.
 type burnTransactor struct {
+	onSend    func()
+	sendErr   error
 	resultErr error
 	sent      int
 }
 
 func (b *burnTransactor) SendSignedUserOperation(*zerodev.UserOperation, bool) (*zerodev.UserOperationResult, error) {
 	b.sent++
+	if b.onSend != nil {
+		b.onSend()
+	}
+	if b.sendErr != nil {
+		return nil, b.sendErr
+	}
 	return &zerodev.UserOperationResult{}, nil
 }
 
@@ -145,7 +155,7 @@ func TestDisconnectSavesItsFailures(t *testing.T) {
 		record.VehicleTokenID = null.Int64From(300)
 
 		w := &DeleteWorker{logger: zerolog.Nop(), dbs: pdb}
-		require.Error(t, w.update(ctx, record, DeleteArgs{VIN: record.Vin}, boil.Whitelist(dbmodels.VinColumns.VehicleTokenID)))
+		require.Error(t, w.update(ctx, record, record.OnboardingStatus, boil.Whitelist(dbmodels.VinColumns.VehicleTokenID)))
 	})
 }
 
@@ -200,5 +210,73 @@ func TestBurnSaveFailureFailsTheJob(t *testing.T) {
 
 		require.ErrorContains(t, err, "status refused")
 		require.Equal(t, OnboardingStatusBurnSDSuccess, findRecord(t, pdb, "ABCDEFG1234560012").OnboardingStatus)
+	})
+}
+
+// burned saves the record as a finished disconnect leaves it: its SD burned.
+func burned(t *testing.T, pdb *db.Store, vin string) {
+	t.Helper()
+	record := findRecord(t, pdb, vin)
+	record.OnboardingStatus = OnboardingStatusBurnSDSuccess
+	record.SyntheticTokenID = null.Int64{}
+	record.WalletIndex = null.Int64{}
+	record.DisconnectionStatus = null.StringFrom("succeeded")
+	_, err := record.Update(context.Background(), pdb.DBS().Writer, boil.Infer())
+	require.NoError(t, err)
+}
+
+// TestStaleBurnJobKeepsTheBurn: a disconnect or delete job read the record before
+// another job for the VIN burned it, and wrote what it had read back over the
+// burn: a failed status with the burned SD or vehicle. Their saves happen only
+// while the record is still at the status the job read or last saved now, and
+// the job is cancelled otherwise.
+func TestStaleBurnJobKeepsTheBurn(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+	settings.EnableVendorConnection = true
+	errBurned := errors.New("ERC721: invalid token ID")
+
+	t.Run("disconnect", func(t *testing.T) {
+		const vin = "ABCDEFG1234560021"
+		insertRecord(t, pdb, connectedRecord(vin, 141))
+		// Another disconnect finishes while this one disconnects the vendor.
+		vendor := &fakeVendor{onDisconnect: func() { burned(t, pdb, vin) }}
+		tr := &burnTransactor{sendErr: errBurned}
+		w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tr, vendor: vendor}
+
+		err := w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: vin}})
+
+		var cancelled *river.JobCancelError
+		require.ErrorAs(t, err, &cancelled)
+		require.Zero(t, tr.sent)
+		record := findRecord(t, pdb, vin)
+		require.Equal(t, OnboardingStatusBurnSDSuccess, record.OnboardingStatus)
+		require.False(t, record.SyntheticTokenID.Valid, "the burned SD isn't written back")
+		require.False(t, record.WalletIndex.Valid)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		const vin = "ABCDEFG1234560022"
+		record := connectedRecord(vin, 142)
+		record.OnboardingStatus = OnboardingStatusBurnSDSuccess
+		record.SyntheticTokenID = null.Int64{}
+		record.WalletIndex = null.Int64{}
+		insertRecord(t, pdb, record)
+		// Another deletion burns the vehicle as this one sends its burn.
+		tr := &burnTransactor{sendErr: errBurned, onSend: func() {
+			deleted := findRecord(t, pdb, vin)
+			deleted.OnboardingStatus = OnboardingStatusBurnVehicleSuccess
+			deleted.VehicleTokenID = null.Int64{}
+			_, err := deleted.Update(ctx, pdb.DBS().Writer, boil.Infer())
+			require.NoError(t, err)
+		}}
+		w := &DeleteWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tr, vendor: &fakeVendor{}}
+
+		err := w.Work(ctx, &river.Job[DeleteArgs]{Args: DeleteArgs{VIN: vin}})
+
+		require.ErrorIs(t, err, errBurned, "the burn's error, not masked by the refused save")
+		record = findRecord(t, pdb, vin)
+		require.Equal(t, OnboardingStatusBurnVehicleSuccess, record.OnboardingStatus)
+		require.False(t, record.VehicleTokenID.Valid, "the burned vehicle isn't written back")
 	})
 }

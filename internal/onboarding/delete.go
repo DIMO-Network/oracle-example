@@ -20,18 +20,23 @@ import (
 )
 
 type DeleteArgs struct {
-	VIN           string                 `json:"vin"`
+	VIN           string                 `json:"vin" river:"unique"`
 	UserOperation *zerodev.UserOperation `json:"userOperation"`
 }
 
 func (a DeleteArgs) Kind() string {
 	return "delete"
 }
+
+// InsertOpts: a burn runs once, and a VIN has one delete job queued or working at
+// a time. A second one, from a double submit say, is skipped as a duplicate: it
+// would read the record before the first burned, and write it back.
 func (a DeleteArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		MaxAttempts: 1,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: false,
+			ByArgs:  true,
+			ByState: liveJobStates,
 		},
 	}
 }
@@ -116,13 +121,16 @@ func (w *DeleteWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*d
 }
 
 func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodels.Vin, args DeleteArgs) (_ *dbmodels.Vin, err error) {
+	// The record is saved only while it's still at the status the job read.
+	from := record.OnboardingStatus
+
 	// make sure we save status update, even once River has cancelled the job: a
 	// burn it sent must be recorded. A failed save fails the job, unless it failed
 	// already.
 	defer (func() {
 		saveCtx, cancel := saveContext(ctx)
 		defer cancel()
-		if saveErr := w.update(saveCtx, record, args, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID)); err == nil {
+		if saveErr := w.update(saveCtx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.VehicleTokenID)); err == nil {
 			err = saveErr
 		}
 	})()
@@ -156,13 +164,8 @@ func (w *DeleteWorker) BurnVehicleAndUpdate(ctx context.Context, record *dbmodel
 	return record, nil
 }
 
-func (w *DeleteWorker) update(ctx context.Context, record *dbmodels.Vin, args DeleteArgs, columns boil.Columns) error {
-	if _, err := record.Update(ctx, w.dbs.DBS().Writer, columns); err != nil {
-		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
-		return fmt.Errorf("failed to update VIN record: %w", err)
-	}
-
-	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
-
-	return nil
+// update saves the record's columns if its status in the database is still from,
+// the status the job read or last saved.
+func (w *DeleteWorker) update(ctx context.Context, record *dbmodels.Vin, from int, columns boil.Columns) error {
+	return updateIfStatus(ctx, w.dbs, w.logger, record, from, columns)
 }

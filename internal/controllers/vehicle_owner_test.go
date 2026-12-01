@@ -676,3 +676,32 @@ func (s *VehicleControllerTestSuite) TestFailedDeleteCanBeSubmittedAgain() {
 	s.Contains(body, `"status":"Pending"`)
 	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1)
 }
+
+// TestBurnJobsAreUniquePerVIN: submitting a VIN's disconnect or deletion twice
+// queued two jobs; the second read the record before the first burned it, and
+// wrote it back. A VIN has one disconnect and one delete job queued or working now.
+func (s *VehicleControllerTestSuite) TestBurnJobsAreUniquePerVIN() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:              ownerTestVIN,
+		OnboardingStatus: onboarding.OnboardingStatusMintSuccess,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(ownerTestVehicle),
+		SyntheticTokenID: null.Int64From(ownerTestSD),
+	})
+	s.insertVin(&dbmodels.Vin{
+		Vin:              "ABCDEFG1234567891",
+		OnboardingStatus: onboarding.OnboardingStatusBurnSDSuccess,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+		VehicleTokenID:   null.Int64From(ownerTestVehicle + 1),
+	})
+	appA := s.ownerTestApp(walletA, ownedVehicle(ownerTestVehicle, walletA, ownerTestSD), ownedVehicle(ownerTestVehicle+1, walletA, 0))
+
+	for range 2 {
+		status, body := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		status, body = s.do(appA, "POST", "/vehicle/delete", userOperationBody("vinDeleteData", "ABCDEFG1234567891"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+	}
+	s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1)
+	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1)
+}

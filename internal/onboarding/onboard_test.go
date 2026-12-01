@@ -820,3 +820,34 @@ func TestMintSaveFailureFailsTheJob(t *testing.T) {
 		})
 	}
 }
+
+// TestReconnectMintKeepsADisconnect: a mint job that reconnects a minted VIN whose
+// vendor connection failed read the record before a disconnect burned its SD, and
+// saved MintSuccess over the burn. Until its mint reloads the record, a mint
+// job's saves leave a disconnected or burned record as it is.
+func TestReconnectMintKeepsADisconnect(t *testing.T) {
+	k := newMintTest(t)
+	k.settings.EnableVendorConnection = true
+	args := k.insert("ABCDEFG1234501101", null.Int64From(189701))
+	record := k.record(args.VIN)
+	record.OnboardingStatus = OnboardingStatusMintSuccess
+	record.SyntheticTokenID = null.Int64From(589701)
+	record.WalletIndex = null.Int64From(9701)
+	record.ConnectionStatus = null.StringFrom("failed")
+	k.restore(record)
+
+	// A disconnect burns the SD while the mint job reconnects the vendor.
+	vendor := &fakeVendor{onConnect: func() { burned(t, k.pdb, args.VIN) }}
+	chain := newFakeChain()
+	tr := &chainTransactor{chain: chain}
+	w := k.worker(tr, chain)
+	w.vendor = vendor
+
+	require.NoError(t, k.work(w, args))
+
+	require.Empty(t, tr.sent)
+	record = k.record(args.VIN)
+	require.Equal(t, OnboardingStatusBurnSDSuccess, record.OnboardingStatus)
+	require.False(t, record.SyntheticTokenID.Valid)
+	require.False(t, record.WalletIndex.Valid)
+}

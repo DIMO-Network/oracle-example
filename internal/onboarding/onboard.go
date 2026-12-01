@@ -289,7 +289,7 @@ func (w *OnboardingWorker) Work(ctx context.Context, job *river.Job[OnboardingAr
 		// failed, MintSuccess isn't saved without them. A record the job read when
 		// it started has them from the database already.
 		record.OnboardingStatus = OnboardingStatusMintSuccess
-		err = w.save(ctx, record, job.Args, mintColumns(reloaded)...)
+		err = w.save(ctx, record, job.Args, reloaded, mintColumns(reloaded)...)
 		if err != nil {
 			return err
 		}
@@ -331,7 +331,7 @@ func (w *OnboardingWorker) MintVehicleWithSDAndUpdate(ctx context.Context, recor
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		if saveErr := w.save(saveCtx, record, args, mintColumns(reloaded)...); err == nil {
+		if saveErr := w.save(saveCtx, record, args, reloaded, mintColumns(reloaded)...); err == nil {
 			err = saveErr
 		}
 	})()
@@ -441,7 +441,7 @@ func (w *OnboardingWorker) MintSDAndUpdate(ctx context.Context, record *dbmodels
 	defer (func() {
 		saveCtx, cancel := afterSendContext(ctx)
 		defer cancel()
-		if saveErr := w.save(saveCtx, record, args, mintColumns(reloaded)...); err == nil {
+		if saveErr := w.save(saveCtx, record, args, reloaded, mintColumns(reloaded)...); err == nil {
 			err = saveErr
 		}
 	})()
@@ -699,7 +699,7 @@ func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record 
 	// make sure we save status update; a failed save fails the job, unless it
 	// failed already
 	defer (func() {
-		if saveErr := w.save(ctx, record, args, dbmodels.VinColumns.OnboardingStatus); err == nil {
+		if saveErr := w.save(ctx, record, args, false, dbmodels.VinColumns.OnboardingStatus); err == nil {
 			err = saveErr
 		}
 	})()
@@ -716,7 +716,7 @@ func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record 
 
 		record.ConnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.DisconnectionStatus = null.String{String: "", Valid: false}
-		err = w.save(ctx, record, args, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
+		err = w.save(ctx, record, args, false, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update connection status")
 			record.OnboardingStatus = OnboardingStatusConnectFailure
@@ -728,7 +728,7 @@ func (w *OnboardingWorker) ConnectToVendorAndUpdate(ctx context.Context, record 
 		w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("Vendor connection is disabled, skipping")
 		record.ConnectionStatus = null.String{String: "succeeded", Valid: true}
 		record.DisconnectionStatus = null.String{String: "", Valid: false}
-		err := w.save(ctx, record, args, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
+		err := w.save(ctx, record, args, false, dbmodels.VinColumns.ConnectionStatus, dbmodels.VinColumns.DisconnectionStatus)
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Failed to update connection status")
 			record.OnboardingStatus = OnboardingStatusConnectFailure
@@ -792,17 +792,26 @@ func mintColumns(reloaded bool) []string {
 // another wallet took the onboarding over since the job was queued, which cancels
 // the job. It never moves a record off MintSuccess: the job may have read the
 // record before another job for the VIN minted it, and saving its status would
-// undo that mint.
-func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, columns ...string) error {
+// undo that mint. Nor, until mint has reloaded the record, off a disconnect or a
+// burn: a job that reconnects a minted VIN may have read it before a disconnect
+// burned its SD. A mint of a new SD for a disconnected VIN moves it off its burn
+// once the mint reloaded it, when it marks the mint sent.
+func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args OnboardingArgs, reloaded bool, columns ...string) error {
 	err := w.withLockedRecord(ctx, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
 		if err := checkJobOwner(current, args.Owner); err != nil {
 			return err
 		}
-		if slices.Contains(columns, dbmodels.VinColumns.OnboardingStatus) &&
-			current.OnboardingStatus == OnboardingStatusMintSuccess && record.OnboardingStatus != OnboardingStatusMintSuccess {
-			w.logger.Info().Str(logfields.VIN, args.VIN).Int("onboardingStatus", record.OnboardingStatus).
-				Msg("VIN is minted; left its record at MintSuccess.")
-			return nil
+		if slices.Contains(columns, dbmodels.VinColumns.OnboardingStatus) && current.OnboardingStatus != record.OnboardingStatus {
+			switch {
+			case current.OnboardingStatus == OnboardingStatusMintSuccess && record.OnboardingStatus != OnboardingStatusMintSuccess:
+				w.logger.Info().Str(logfields.VIN, args.VIN).Int("onboardingStatus", record.OnboardingStatus).
+					Msg("VIN is minted; left its record at MintSuccess.")
+				return nil
+			case !reloaded && IsDisconnectedOrBurned(current.OnboardingStatus):
+				w.logger.Info().Str(logfields.VIN, args.VIN).Int("onboardingStatus", record.OnboardingStatus).Int("currentStatus", current.OnboardingStatus).
+					Msg("VIN was disconnected or burned since the job read it; left its record as it is.")
+				return nil
+			}
 		}
 		_, err := record.Update(ctx, tx, boil.Whitelist(columns...))
 		return err
