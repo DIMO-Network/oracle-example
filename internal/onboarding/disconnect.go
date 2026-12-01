@@ -111,8 +111,10 @@ func (w *DisconnectWorker) Work(ctx context.Context, job *river.Job[DisconnectAr
 	return nil
 }
 
+// GetVinRecord reads the VIN's record from the writer: the job's saves compare
+// against its status, which a replica may not have yet.
 func (w *DisconnectWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*dbmodels.Vin, error) {
-	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Reader)
+	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Writer)
 
 	if err != nil {
 		return nil, err
@@ -127,10 +129,13 @@ func (w *DisconnectWorker) DisconnectFromVendorAndUpdate(ctx context.Context, re
 	// The record is saved only while it's still at the status the job read.
 	from := record.OnboardingStatus
 
-	// make sure we save status update; a failed save fails the job, unless it
-	// failed already
+	// make sure we save status update, even once River has cancelled the job: the
+	// vendor may have disconnected the VIN. A failed save fails the job, unless it
+	// failed already.
 	defer (func() {
-		if saveErr := w.update(ctx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)); err == nil {
+		saveCtx, cancel := saveContext(ctx)
+		defer cancel()
+		if saveErr := w.update(saveCtx, record, from, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus)); err == nil {
 			err = saveErr
 		}
 	})()

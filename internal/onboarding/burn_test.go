@@ -2,6 +2,7 @@ package onboarding
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
@@ -400,4 +401,54 @@ func TestSDBurnedReadsTheAddressThenTheNFT(t *testing.T) {
 			require.Equal(t, tc.burned, burned)
 		})
 	}
+}
+
+// TestBurnJobsReadTheWriter: disconnect and delete jobs read their record from the
+// reader, a replica that may lag the writer their saves compare against.
+func TestBurnJobsReadTheWriter(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+	insertRecord(t, pdb, connectedRecord("ABCDEFG1234560061", 171))
+	deleted := connectedRecord("ABCDEFG1234560062", 172)
+	deleted.OnboardingStatus = OnboardingStatusBurnSDSuccess
+	deleted.SyntheticTokenID = null.Int64{}
+	deleted.WalletIndex = null.Int64{}
+	insertRecord(t, pdb, deleted)
+
+	// The reader is down.
+	reader, err := sql.Open("postgres", settings.DB.BuildConnectionString(true))
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	pdb.DBS().Reader = &db.DB{DB: reader}
+
+	disconnect := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{}, vendor: &fakeVendor{}}
+	require.NoError(t, disconnect.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: "ABCDEFG1234560061"}}))
+	require.Equal(t, OnboardingStatusBurnSDSuccess, findRecordFromWriter(t, pdb, "ABCDEFG1234560061").OnboardingStatus)
+
+	del := &DeleteWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{}, vendor: &fakeVendor{}}
+	require.NoError(t, del.Work(ctx, &river.Job[DeleteArgs]{Args: DeleteArgs{VIN: "ABCDEFG1234560062"}}))
+	require.Equal(t, OnboardingStatusBurnVehicleSuccess, findRecordFromWriter(t, pdb, "ABCDEFG1234560062").OnboardingStatus)
+}
+
+func findRecordFromWriter(t *testing.T, pdb *db.Store, vin string) *dbmodels.Vin {
+	t.Helper()
+	record, err := dbmodels.FindVin(context.Background(), pdb.DBS().Writer, vin)
+	require.NoError(t, err)
+	return record
+}
+
+// TestDisconnectSavesItsStatusPastItsTimeout: a disconnect cancelled by River at
+// its timeout, once the vendor disconnected the VIN, saved its status with the
+// cancelled context, which failed: the record kept saying the VIN was connected.
+func TestDisconnectSavesItsStatusPastItsTimeout(t *testing.T) {
+	pdb, settings := startTestDatabase(t)
+	settings.EnableVendorConnection = true
+	insertRecord(t, pdb, connectedRecord("ABCDEFG1234560071", 181))
+	ctx, cancel := context.WithCancel(context.Background())
+	vendor := &fakeVendor{onDisconnect: cancel}
+	w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: &burnTransactor{}, vendor: vendor}
+
+	require.Error(t, w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: "ABCDEFG1234560071"}}))
+
+	require.Equal(t, OnboardingStatusDisconnectFailure, findRecord(t, pdb, "ABCDEFG1234560071").OnboardingStatus)
 }

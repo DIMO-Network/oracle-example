@@ -110,8 +110,10 @@ func (w *DeleteWorker) Work(ctx context.Context, job *river.Job[DeleteArgs]) err
 	return nil
 }
 
+// GetVinRecord reads the VIN's record from the writer: the job's saves compare
+// against its status, which a replica may not have yet.
 func (w *DeleteWorker) GetVinRecord(ctx context.Context, vinToSearch string) (*dbmodels.Vin, error) {
-	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Reader)
+	vin, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vinToSearch)).One(ctx, w.dbs.DBS().Writer)
 
 	if err != nil {
 		return nil, err
