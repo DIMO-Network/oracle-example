@@ -166,3 +166,24 @@ section in the [DIMO Console](https://console.dimo.org).
 
 
 
+
+# Release notes
+
+### Unique SD wallet indexes (migration `20261201120000_unique_wallet_index`)
+
+This migration adds a unique index on `vins.wallet_index`, over the rows that have one: an SD wallet index is a mint's
+idempotency key, and two VINs holding the same one can't both mint. The oracle never gives two VINs the same index,
+but hand-edited data might. If it has duplicates, the migration fails, and the init container retries it in a loop.
+Check before you deploy:
+
+```sql
+SELECT wallet_index, array_agg(vin) AS vins
+FROM oracle_example.vins
+WHERE wallet_index IS NOT NULL
+GROUP BY wallet_index
+HAVING count(*) > 1;
+```
+
+For each row it returns, keep the index on the VIN whose SD was minted with it (the registry's
+`getSyntheticDeviceIdByAddress` for the index's SD address names it), and set `wallet_index` to NULL on the others,
+only if they have no SD minted and no mint in flight.
