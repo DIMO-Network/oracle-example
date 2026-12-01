@@ -205,6 +205,14 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 	}
 	logger.Debug().Msg("Added delete worker")
 
+	mintRecovery := onboarding.NewMintRecovery(logger, onboarding.NewRegistryMintLookup(tr), ws, os.Db)
+	err = river.AddWorkerSafely(workers, onboarding.NewMintRecoveryWorker(mintRecovery))
+	if err != nil {
+		logger.Fatal().Err(err).Msg("failed to add mint recovery worker")
+		return nil, nil, nil, err
+	}
+	logger.Debug().Msg("Added mint recovery worker")
+
 	dbURL := settings.DB.BuildConnectionString(true)
 	dbPool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
@@ -220,6 +228,7 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 		},
 		Workers:      workers,
 		ErrorHandler: onboarding.NewJobErrorHandler(logger),
+		PeriodicJobs: []*river.PeriodicJob{onboarding.NewMintRecoveryPeriodicJob()},
 	})
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to create river client")

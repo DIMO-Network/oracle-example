@@ -262,6 +262,37 @@ func (ds *Vehicle) InsertOrUpdateVin(ctx context.Context, vin *dbmodels.Vin) err
 	return nil
 }
 
+// GetVinsByOnboardingStatusRange retrieves the VIN records whose onboarding status
+// is in the range.
+func (ds *Vehicle) GetVinsByOnboardingStatusRange(ctx context.Context, minStatus, maxStatus int) (dbmodels.VinSlice, error) {
+	vins, err := dbmodels.Vins(
+		dbmodels.VinWhere.OnboardingStatus.GTE(minStatus),
+		dbmodels.VinWhere.OnboardingStatus.LTE(maxStatus),
+	).All(ctx, ds.pdb.DBS().Writer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get VINs by onboarding status: %w", err)
+	}
+	return vins, nil
+}
+
+// UpdateVinIfStatus saves the record's onboarding status and token IDs if its status
+// in the database is still the given one, and reports whether it did. Its SD wallet
+// index is left alone: a mint job may be setting it.
+func (ds *Vehicle) UpdateVinIfStatus(ctx context.Context, vin *dbmodels.Vin, status int) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(status),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: vin.OnboardingStatus,
+		dbmodels.VinColumns.VehicleTokenID:   vin.VehicleTokenID,
+		dbmodels.VinColumns.SyntheticTokenID: vin.SyntheticTokenID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to update VIN record: %w", err)
+	}
+	return updated == 1, nil
+}
+
 // ClaimVin binds the VIN's onboarding to the owner and moves it to status, so the
 // owner verifies it again, if the record is still as the caller read it (its owner
 // and status), and nothing is minted for it or held for a mint: no vehicle token ID

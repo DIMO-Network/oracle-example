@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -291,4 +292,36 @@ func (s *VehicleControllerTestSuite) TestDisconnectAndDeleteNeedTheVehicleOwner(
 		s.Require().Equal(fiber.StatusOK, status, body)
 		s.Len(s.queuedJobs(deleteKind), 1)
 	})
+}
+
+// noMints is a chain with no mints on it.
+type noMints struct{}
+
+func (noMints) MintBySDAddress(context.Context, common.Address) (*onboarding.ChainMint, error) {
+	return nil, nil
+}
+
+// TestSubmitMintRecoversADeadMint: a mint job whose pod was killed left its record
+// at ConnectSuccess, which looks like a mint in progress and was never submitted
+// again. Submitting the mint settles it first, so it's minted again.
+func (s *VehicleControllerTestSuite) TestSubmitMintRecoversADeadMint() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:                ownerTestVIN,
+		OnboardingStatus:   onboarding.OnboardingStatusConnectSuccess,
+		OwnerAddress:       null.StringFrom(walletA.Hex()),
+		DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+	})
+
+	logger := zerolog.Nop()
+	identity := mocks.NewIdentityAPIMock(nil, nil)
+	c := NewVehiclesController(&config.Settings{}, &logger, identity, s.vs, s.river, nil, nil)
+	c.mintRecovery = onboarding.NewMintRecovery(logger, noMints{}, nil, s.vs)
+	app := fiber.New(fiber.Config{EnableSplittingOnParsers: true})
+	app.Post("/vehicle/mint", test.AuthInjectorTestHandler("testUserID", &walletA), c.SubmitMintDataForVins)
+
+	status, body := s.do(app, "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+	s.Require().Equal(fiber.StatusOK, status, body)
+	s.Contains(body, `"status":"Pending"`)
+	s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 1, "the dead mint is minted again")
+	s.Equal(onboarding.OnboardingStatusMintFailure, s.loadVin(ownerTestVIN).OnboardingStatus)
 }

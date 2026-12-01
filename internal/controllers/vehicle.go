@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
@@ -33,17 +34,18 @@ import (
 var vinRegexp, _ = regexp.Compile("^[A-HJ-NPR-Z0-9]{17}$")
 
 type VehicleController struct {
-	settings    *config.Settings
-	logger      *zerolog.Logger
-	identity    service.IdentityAPI
-	vs          *service.Vehicle
-	riverClient *river.Client[pgx.Tx]
-	ws          service.SDWalletsAPI
-	tr          *transactions.Client
+	settings     *config.Settings
+	logger       *zerolog.Logger
+	identity     service.IdentityAPI
+	vs           *service.Vehicle
+	riverClient  *river.Client[pgx.Tx]
+	ws           service.SDWalletsAPI
+	tr           *transactions.Client
+	mintRecovery *onboarding.MintRecovery
 }
 
 func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, identity service.IdentityAPI, vs *service.Vehicle, riverClient *river.Client[pgx.Tx], ws service.SDWalletsAPI, tr *transactions.Client) *VehicleController {
-	return &VehicleController{
+	c := &VehicleController{
 		settings:    settings,
 		logger:      logger,
 		identity:    identity,
@@ -51,6 +53,30 @@ func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, id
 		riverClient: riverClient,
 		ws:          ws,
 		tr:          tr,
+	}
+	if tr != nil {
+		c.mintRecovery = onboarding.NewMintRecovery(*logger, onboarding.NewRegistryMintLookup(tr), ws, vs)
+	}
+	return c
+}
+
+// recoverMints settles the VINs' records whose mint job died, so they can move on:
+// one whose mint landed is recorded as minted, and one whose mint didn't can be
+// minted again. Without a River client it can't tell a dead job from a live one,
+// and does nothing.
+func (v *VehicleController) recoverMints(ctx context.Context, vins []string) {
+	if v.mintRecovery == nil || v.riverClient == nil {
+		return
+	}
+	records, err := v.vs.GetVehiclesByVins(ctx, vins)
+	if err != nil {
+		v.logger.Warn().Err(err).Msg("Failed to load records to recover mints")
+		return
+	}
+	for _, record := range records {
+		if err := v.mintRecovery.Recover(ctx, v.riverClient, record); err != nil {
+			v.logger.Error().Err(err).Str(logfields.VIN, record.Vin).Msg("Failed to recover a mint.")
+		}
 	}
 }
 
@@ -426,6 +452,10 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 	vinStatuses := make([]VinStatus, 0, len(params.Vins))
 
 	if len(validVins) > 0 {
+		// A mint whose job died is settled first: it looks like a mint in progress,
+		// which nobody can move on.
+		v.recoverMints(c.Context(), validVins)
+
 		dbVins, err := v.vs.GetVehiclesByVins(c.Context(), validVins)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -821,6 +851,10 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 	statuses := make([]VinStatus, 0, len(params.VinMintingData))
 
 	if len(validVins) > 0 {
+		// A record whose mint job died looks like a mint in progress, which isn't
+		// submitted again: settle it first.
+		v.recoverMints(c.Context(), validVins)
+
 		dbVins, err := v.vs.GetVehiclesByVins(c.Context(), validVins)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
