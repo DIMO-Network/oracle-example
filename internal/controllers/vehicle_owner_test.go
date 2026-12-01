@@ -899,3 +899,30 @@ func (s *VehicleControllerTestSuite) TestNoMintForAFailedDisconnect() {
 	}
 	s.Empty(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()))
 }
+
+// TestVerifyBehindAnotherWalletsJob: a wallet that took a VIN's onboarding over
+// while the previous wallet's verify job was still queued had its own verify job
+// skipped as a duplicate and answered Pending. The previous wallet's job is then
+// cancelled, as the onboarding isn't its owner's, and nothing verified the VIN.
+// It's answered 409 now, so the new owner retries once the old job is gone.
+func (s *VehicleControllerTestSuite) TestVerifyBehindAnotherWalletsJob() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:              ownerTestVIN,
+		OnboardingStatus: onboarding.OnboardingStatusSubmitUnknown,
+		OwnerAddress:     null.StringFrom(walletB.Hex()),
+	})
+	_, err := s.river.Insert(s.ctx, onboarding.VerifyArgs{VIN: ownerTestVIN, Owner: walletA}, nil)
+	s.Require().NoError(err)
+
+	status, body := s.do(s.ownerTestApp(walletB), "POST", "/vehicle/verify", verifyBody(ownerTestVIN))
+	s.Equal(fiber.StatusConflict, status, body)
+	s.Len(s.queuedJobs(onboarding.VerifyArgs{}.Kind()), 1)
+
+	s.Run("its own queued job is reported pending", func() {
+		status, body := s.do(s.ownerTestApp(walletA), "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567891"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		status, body = s.do(s.ownerTestApp(walletA), "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567891"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Contains(body, `"status":"Pending"`)
+	})
+}

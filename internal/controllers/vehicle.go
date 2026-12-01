@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
@@ -686,7 +687,8 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 			}
 
 			localLog.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("Submitting VIN verification job")
-			_, err = v.riverClient.Insert(c.Context(), onboarding.VerifyArgs{
+			var inserted *rivertype.JobInsertResult
+			inserted, err = v.riverClient.Insert(c.Context(), onboarding.VerifyArgs{
 				VIN:         vin.Vin,
 				CountryCode: vin.CountryCode,
 				Owner:       walletAddress,
@@ -700,6 +702,23 @@ func (v *VehicleController) SubmitVerificationForVins(c *fiber.Ctx) error {
 					Details: onboarding.GetDetailedStatus(onboarding.OnboardingStatusSubmitFailure),
 				})
 			} else {
+				// The VIN's verify job slot may hold another wallet's job, queued before
+				// this wallet took the onboarding over: that job will be cancelled, and
+				// this one was skipped, so nothing would verify the VIN.
+				if inserted.UniqueSkippedAsDuplicate {
+					var queued onboarding.VerifyArgs
+					if err := json.Unmarshal(inserted.Job.EncodedArgs, &queued); err != nil {
+						localLog.Error().Err(err).Str(logfields.VIN, vin.Vin).Msg("Failed to read the VIN's queued verify job")
+						return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+							"error": fmt.Sprintf("Failed to submit verification for vin: %s", vin.Vin),
+						})
+					}
+					if queued.Owner != walletAddress {
+						return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+							"error": fmt.Sprintf("A verification of VIN %s by another wallet is still being settled, retry shortly", vin.Vin),
+						})
+					}
+				}
 				v.logger.Debug().Str(logfields.VIN, vin.Vin).Str(logfields.CountryCode, vin.CountryCode).Msg("VIN verification job submitted")
 				vinStatuses = append(vinStatuses, VinStatus{
 					Vin:     vin.Vin,
