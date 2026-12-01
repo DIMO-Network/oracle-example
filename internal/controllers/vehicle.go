@@ -280,16 +280,29 @@ func (v *VehicleController) RegisterVehicle(c *fiber.Ctx) error {
 		}
 
 		// The caller owns the VIN's vehicle: it refreshes the vehicle's SD and
-		// definition.
+		// definition, only while the VIN is minted. A disconnect or mint in progress,
+		// or done, owns the SD: just after a burn, identity-api may still have the
+		// burned SD.
+		if record.OnboardingStatus != onboarding.OnboardingStatusMintSuccess {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error": fmt.Sprintf("VIN %s isn't minted; its vehicle can't be refreshed now", vin),
+			})
+		}
 		if identityVehicle.SyntheticDevice.TokenID != 0 {
 			record.SyntheticTokenID = null.Int64From(identityVehicle.SyntheticDevice.TokenID)
 		}
 		if identityVehicle.Definition.ID != "" {
 			record.DeviceDefinitionID = null.StringFrom(identityVehicle.Definition.ID)
 		}
-		if err := v.vs.UpdateVehicleIdentity(c.Context(), record); err != nil {
+		refreshed, err := v.vs.UpdateVehicleIdentity(c.Context(), record)
+		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 				"error": "Failed to register Vehicle",
+			})
+		}
+		if !refreshed {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error": fmt.Sprintf("The onboarding of VIN %s changed meanwhile, try again", vin),
 			})
 		}
 	} else if refused := v.attachVehicle(c.Context(), record, identityVehicle, walletAddress); refused != nil {

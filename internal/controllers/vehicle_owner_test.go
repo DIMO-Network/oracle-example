@@ -311,9 +311,9 @@ func registerBody(vin string, tokenID int64) string {
 // verified onboarding. A vehicle is registered now only for a VIN the caller
 // verified, which ran the vendor's Validate for it, and that nothing is minting.
 func (s *VehicleControllerTestSuite) TestRegisterVehicleIsBoundToTheOnboardingOwner() {
-	// Wallet A owns vehicles 100 to 102, each with an SD and its own definition.
+	// Wallet A owns vehicles 100 to 103, each with an SD and its own definition.
 	var vehicles []models.Vehicle
-	for tokenID := int64(100); tokenID <= 102; tokenID++ {
+	for tokenID := int64(100); tokenID <= 103; tokenID++ {
 		vehicle := ownedVehicle(tokenID, walletA, tokenID+100)
 		vehicle.Definition = models.Definition{ID: "tesla_model_3_2024"}
 		vehicles = append(vehicles, vehicle)
@@ -425,6 +425,20 @@ func (s *VehicleControllerTestSuite) TestRegisterVehicleIsBoundToTheOnboardingOw
 		record = s.loadVin("ABCDEFG1234567810")
 		s.Equal(null.Int64From(202), record.SyntheticTokenID)
 		s.Equal("tesla_model_3_2024", record.DeviceDefinitionID.String)
+	})
+
+	s.Run("a vehicle whose SD was just burned isn't refreshed", func() {
+		// A disconnect burned the SD of vehicle 103; identity-api still has it.
+		record := verified("ABCDEFG1234567811", walletA)
+		record.OnboardingStatus = onboarding.OnboardingStatusBurnSDSuccess
+		record.VehicleTokenID = null.Int64From(103)
+		s.insertVin(record)
+		status, _ := s.do(appA, "POST", "/vehicle/register", registerBody("ABCDEFG1234567811", 103))
+		s.Equal(fiber.StatusConflict, status)
+
+		record = s.loadVin("ABCDEFG1234567811")
+		s.Equal(onboarding.OnboardingStatusBurnSDSuccess, record.OnboardingStatus)
+		s.False(record.SyntheticTokenID.Valid, "the burned SD isn't written back")
 	})
 }
 

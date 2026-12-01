@@ -263,12 +263,23 @@ func (ds *Vehicle) AttachVehicle(ctx context.Context, vin *dbmodels.Vin, vehicle
 	return true, nil
 }
 
-// UpdateVehicleIdentity saves the SD and device definition of the record's vehicle.
-func (ds *Vehicle) UpdateVehicleIdentity(ctx context.Context, vin *dbmodels.Vin) error {
-	if _, err := vin.Update(ctx, ds.pdb.DBS().Writer, boil.Whitelist(dbmodels.VinColumns.SyntheticTokenID, dbmodels.VinColumns.DeviceDefinitionID)); err != nil {
-		return fmt.Errorf("failed to update VIN record: %w", err)
+// UpdateVehicleIdentity saves the SD and device definition of the record's vehicle,
+// if the record is still minted as the caller read it: at MintSuccess, with its
+// owner and vehicle. It reports whether it did.
+func (ds *Vehicle) UpdateVehicleIdentity(ctx context.Context, vin *dbmodels.Vin) (bool, error) {
+	updated, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin.Vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
+		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
+		dbmodels.VinWhere.VehicleTokenID.EQ(vin.VehicleTokenID),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.SyntheticTokenID:   vin.SyntheticTokenID,
+		dbmodels.VinColumns.DeviceDefinitionID: vin.DeviceDefinitionID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to update VIN record: %w", err)
 	}
-	return nil
+	return updated == 1, nil
 }
 
 // GetVinsByOnboardingStatusRange retrieves the VIN records whose onboarding status
