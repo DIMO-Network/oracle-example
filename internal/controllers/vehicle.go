@@ -1046,6 +1046,20 @@ func (v *VehicleController) SubmitMintDataForVins(c *fiber.Ctx) error {
 					})
 				} else {
 					if inserted.UniqueSkippedAsDuplicate {
+						// A job a killed pod left running holds the VIN's slot until River's
+						// rescuer discards it: nothing would run the mint.
+						live, err := onboarding.MintJobLive(c.Context(), v.riverClient, mint.Vin)
+						if err != nil {
+							localLog.Error().Err(err).Str(logfields.VIN, mint.Vin).Msg("Failed to look up the VIN's mint jobs")
+							return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+								"error": "Failed to submit the mints",
+							})
+						}
+						if !live {
+							return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+								"error": fmt.Sprintf("A previous mint of VIN %s is still being settled, retry shortly", mint.Vin),
+							})
+						}
 						v.logger.Info().Str(logfields.VIN, mint.Vin).Msg("A minting job for the VIN is queued already")
 					} else {
 						v.logger.Debug().Str(logfields.VIN, mint.Vin).Msg("minting job submitted")

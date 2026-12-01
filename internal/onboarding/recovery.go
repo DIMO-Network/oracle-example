@@ -49,8 +49,9 @@ func IsMintSent(status int) bool {
 	return status == OnboardingStatusMintUnknown || status == OnboardingStatusMintPending
 }
 
-// mintJobLive reports whether a mint job for the VIN is queued or still working.
-func mintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+// MintJobLive reports whether a mint job for the VIN is queued or still working: a
+// job still marked running past MintJobDeadAfter is dead.
+func MintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) {
 	list, err := jobs.JobList(ctx, river.NewJobListParams().
 		Kinds(OnboardingArgs{}.Kind()).
 		States(liveJobStates...).
@@ -255,7 +256,7 @@ func (r *MintRecovery) Recover(ctx context.Context, jobs JobLister, record *dbmo
 	if !isMintInFlight(record.OnboardingStatus) {
 		return nil
 	}
-	if live, err := mintJobLive(ctx, jobs, record.Vin); err != nil || live {
+	if live, err := MintJobLive(ctx, jobs, record.Vin); err != nil || live {
 		return err
 	}
 

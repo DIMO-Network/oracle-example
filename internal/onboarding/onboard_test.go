@@ -781,7 +781,7 @@ func TestTakeoverCancelsAStartedMint(t *testing.T) {
 // timeout, though a mint it sent just before then polls for its receipt for 4
 // minutes, and each of those calls can take up to rpcTimeout. It's 10 minutes now.
 func TestMintJobDeadAfterHasSlack(t *testing.T) {
-	live, err := mintJobLive(context.Background(), runningJob(MintJobTimeout+8*time.Minute), "ABCDEFG1234500001")
+	live, err := MintJobLive(context.Background(), runningJob(MintJobTimeout+8*time.Minute), "ABCDEFG1234500001")
 	require.NoError(t, err)
 	require.True(t, live)
 	require.Greater(t, WalletIndexCoolDown, MintJobDeadAfter)

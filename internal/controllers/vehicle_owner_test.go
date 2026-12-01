@@ -617,3 +617,31 @@ func (s *VehicleControllerTestSuite) TestMintDataWithABadTokenID() {
 		s.Contains(body, "Failed to set integration or connection token ID")
 	}
 }
+
+// TestSubmitMintWithADeadJob: a pod killed mid-mint leaves its job running. Mint
+// recovery takes it for dead after MintJobDeadAfter and fails its record, but the
+// dead job held the VIN's unique mint job slot until River's rescuer discarded it:
+// a resubmitted mint was skipped as a duplicate and answered Pending, and no job
+// ran. It's answered 409 now, so the caller retries once the slot is free.
+func (s *VehicleControllerTestSuite) TestSubmitMintWithADeadJob() {
+	s.insertVin(&dbmodels.Vin{
+		Vin:                ownerTestVIN,
+		OnboardingStatus:   onboarding.OnboardingStatusConnectSuccess,
+		OwnerAddress:       null.StringFrom(walletA.Hex()),
+		DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+	})
+	dead, err := s.river.Insert(s.ctx, onboarding.OnboardingArgs{VIN: ownerTestVIN, Owner: walletA}, nil)
+	s.Require().NoError(err)
+	_, err = s.pdb.DBS().Writer.ExecContext(s.ctx, `UPDATE river_job SET state = 'running', attempt = 1, attempted_at = $1 WHERE id = $2`,
+		time.Now().Add(-onboarding.MintJobDeadAfter-10*time.Minute), dead.Job.ID)
+	s.Require().NoError(err)
+
+	logger := zerolog.Nop()
+	c := s.ownerTestController()
+	c.mintRecovery = onboarding.NewMintRecovery(logger, noMints{}, nil, s.vs)
+
+	status, body := s.do(s.appFor(walletA, c), "POST", "/vehicle/mint", mintBody(ownerTestVIN))
+	s.Equal(fiber.StatusConflict, status, body)
+	s.Equal(onboarding.OnboardingStatusMintFailure, s.loadVin(ownerTestVIN).OnboardingStatus, "recovery failed the dead mint")
+	s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 1, "only the dead job")
+}
