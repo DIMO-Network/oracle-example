@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/shared/pkg/db"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"github.com/volatiletech/null/v8"
@@ -79,4 +82,42 @@ func TestWalletIndexIsUnique(t *testing.T) {
 	// Records without an index are many.
 	insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234500903"})
 	insertRecord(t, pdb, &dbmodels.Vin{Vin: "ABCDEFG1234500904"})
+}
+
+// TestWalletIndexHeldWhileAMintJobRuns: a failed mint's SD wallet index was let go
+// once the VIN's last mint job started more than the cool-down ago, even while that
+// job was still marked running. A send can hang that long, and a takeover then
+// minted a second vehicle. The index is held while any mint job for the VIN runs.
+func TestWalletIndexHeldWhileAMintJobRuns(t *testing.T) {
+	k := newMintTest(t)
+	pool, err := pgxpool.New(k.ctx, k.settings.DB.BuildConnectionString(true))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{SkipUnknownJobCheck: true})
+	require.NoError(t, err)
+
+	args := k.insert("ABCDEFG1234501001", null.Int64{})
+	record := k.record(args.VIN)
+	record.OnboardingStatus = OnboardingStatusMintFailure
+	record.WalletIndex = null.Int64From(9800)
+	k.restore(record)
+
+	// A mint job for the VIN started two hours ago, and is still marked running.
+	job, err := client.Insert(k.ctx, args, nil)
+	require.NoError(t, err)
+	_, err = k.pdb.DBS().Writer.ExecContext(k.ctx, `UPDATE river_job SET state = 'running', attempt = 1, created_at = $1, attempted_at = $1 WHERE id = $2`,
+		time.Now().Add(-2*time.Hour), job.Job.ID)
+	require.NoError(t, err)
+
+	released, err := k.recoveryOn(newFakeChain()).ReleasableWalletIndex(k.ctx, client, record)
+	require.NoError(t, err)
+	require.False(t, released)
+
+	// Once the job ended, longer than the cool-down ago, the index can go.
+	_, err = k.pdb.DBS().Writer.ExecContext(k.ctx, `UPDATE river_job SET state = 'discarded', finalized_at = $1 WHERE id = $2`,
+		time.Now().Add(-2*time.Hour), job.Job.ID)
+	require.NoError(t, err)
+	released, err = k.recoveryOn(newFakeChain()).ReleasableWalletIndex(k.ctx, client, record)
+	require.NoError(t, err)
+	require.True(t, released)
 }

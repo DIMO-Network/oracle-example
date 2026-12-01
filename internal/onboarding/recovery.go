@@ -79,6 +79,20 @@ func HasRecentMintJob(ctx context.Context, jobs JobLister, vin string) (bool, er
 	return hasMintJobWithin(ctx, jobs, vin, RecentMintWindow)
 }
 
+// mintJobRunning reports whether a mint job for the VIN is marked running, however
+// long ago it started.
+func mintJobRunning(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+	list, err := jobs.JobList(ctx, river.NewJobListParams().
+		Kinds(OnboardingArgs{}.Kind()).
+		States(rivertype.JobStateRunning).
+		Where("args->>'vin' = @vin", river.NamedArgs{"vin": vin}).
+		First(1))
+	if err != nil {
+		return false, fmt.Errorf("failed to list running mint jobs for VIN %s: %w", vin, err)
+	}
+	return len(list.Jobs) > 0, nil
+}
+
 // hasMintJobWithin reports whether a mint job for the VIN was queued, ran or ended
 // within the window, in any state. A job's row stays until River's job cleaner
 // deletes it, a day after it ended or a week if it failed: long past the window.
@@ -306,13 +320,18 @@ func (r *MintRecovery) Recover(ctx context.Context, jobs JobLister, record *dbmo
 // failed mint may be let go, for another wallet to take the VIN's onboarding
 // over. A failed mint keeps its index, so a retry sends the same SD address and
 // the registry lets at most one of the two mints land. Once no mint job for the
-// VIN ran within WalletIndexCoolDown, and the chain has no SD with the index's
-// address, no mint sent with it is going to land. If the chain has one, the mint
-// landed after its job gave up on it: it's recorded on the record, and the index
-// isn't let go.
+// VIN is running, none ran within WalletIndexCoolDown, and the chain has no SD
+// with the index's address, no mint sent with it is going to land. A job still
+// marked running is waited for however long it has run: it may be sending a mint
+// with the index. If the chain has the SD, the mint landed after its job gave up
+// on it: it's recorded on the record, and the index isn't let go.
 func (r *MintRecovery) ReleasableWalletIndex(ctx context.Context, jobs JobLister, record *dbmodels.Vin) (bool, error) {
 	if !record.WalletIndex.Valid || record.VehicleTokenID.Valid || isMintInFlight(record.OnboardingStatus) {
 		return false, nil
+	}
+	running, err := mintJobRunning(ctx, jobs, record.Vin)
+	if err != nil || running {
+		return false, err
 	}
 	recent, err := hasMintJobWithin(ctx, jobs, record.Vin, WalletIndexCoolDown)
 	if err != nil || recent {
