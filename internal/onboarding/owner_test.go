@@ -2,14 +2,20 @@ package onboarding
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
+	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/oracle-example/internal/test"
 	"github.com/DIMO-Network/shared/pkg/db"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"github.com/volatiletech/null/v8"
@@ -121,6 +127,64 @@ func TestVerifyIsBoundToTheOnboardingOwner(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, OnboardingStatusVendorValidationFailure, findRecord(t, pdb, "ABCDEFG1234567892").OnboardingStatus)
 	})
+}
+
+// failingDecoder is a VIN decoder that is down.
+type failingDecoder struct{}
+
+func (failingDecoder) DecodeVin(string, string) (*service.DecodeVinResponse, error) {
+	return nil, errors.New("decoder unavailable")
+}
+
+// retryNow retries a failed job right away.
+type retryNow struct{}
+
+func (retryNow) NextRetry(*rivertype.JobRow) time.Time { return time.Now() }
+
+// TestFailingVerifyGivesUp: a verification that kept failing stayed retryable for
+// about 18 days with River's default of 25 attempts. All that time it counted as
+// a job working on the VIN, so no other wallet could take the VIN over. It gives
+// up after VerifyMaxAttempts now.
+func TestFailingVerifyGivesUp(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+	insertRecord(t, pdb, &dbmodels.Vin{
+		Vin:              "ABCDEFG1234567890",
+		OnboardingStatus: OnboardingStatusSubmitUnknown,
+		OwnerAddress:     null.StringFrom(walletA.Hex()),
+	})
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &VerifyWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, dd: failingDecoder{}})
+	pool, err := pgxpool.New(ctx, settings.DB.BuildConnectionString(true))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+		Queues:            map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 1}},
+		Workers:           workers,
+		RetryPolicy:       retryNow{},
+		FetchCooldown:     10 * time.Millisecond,
+		FetchPollInterval: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() { _ = client.Stop(ctx) })
+
+	inserted, err := client.Insert(ctx, VerifyArgs{VIN: "ABCDEFG1234567890", CountryCode: "USA", Owner: walletA}, nil)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		job, err := client.JobGet(ctx, inserted.Job.ID)
+		return err == nil && job.State == rivertype.JobStateDiscarded
+	}, 30*time.Second, 50*time.Millisecond)
+	job, err := client.JobGet(ctx, inserted.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, VerifyMaxAttempts, job.Attempt)
+
+	live, err := HasLiveJob(ctx, client, "ABCDEFG1234567890")
+	require.NoError(t, err)
+	require.False(t, live, "the VIN can be taken over")
+	require.Equal(t, OnboardingStatusDecodingFailure, findRecord(t, pdb, "ABCDEFG1234567890").OnboardingStatus)
 }
 
 func TestMintJobIsBoundToTheOnboardingOwner(t *testing.T) {

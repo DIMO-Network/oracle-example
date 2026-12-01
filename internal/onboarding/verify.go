@@ -29,8 +29,15 @@ func (a VerifyArgs) Kind() string {
 	return "verify"
 }
 
+// VerifyMaxAttempts: a failing verification is retried twice, for a vendor or
+// decoder outage, then given up. With River's default of 25 attempts it stayed
+// retryable for about 18 days: a queued job, which blocked any other wallet from
+// taking the VIN over, and which raced the owner's own resubmissions.
+const VerifyMaxAttempts = 3
+
 func (VerifyArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
+		MaxAttempts: VerifyMaxAttempts,
 		UniqueOpts: river.UniqueOpts{
 			ByArgs: false,
 		},
