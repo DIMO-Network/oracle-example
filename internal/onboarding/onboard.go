@@ -24,7 +24,6 @@ import (
 	"github.com/volatiletech/null/v8"
 	"github.com/volatiletech/sqlboiler/v4/boil"
 	"github.com/volatiletech/sqlboiler/v4/queries"
-	"github.com/volatiletech/sqlboiler/v4/queries/qm"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -816,24 +815,5 @@ func (w *OnboardingWorker) save(ctx context.Context, record *dbmodels.Vin, args 
 // has it, locked against other writes until fn returns. An error from fn rolls
 // the transaction back.
 func (w *OnboardingWorker) withLockedRecord(ctx context.Context, vin string, fn func(tx *sql.Tx, current *dbmodels.Vin) error) error {
-	tx, err := w.dbs.DBS().Writer.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	current, err := dbmodels.Vins(dbmodels.VinWhere.Vin.EQ(vin), qm.For("UPDATE")).One(ctx, tx)
-	if err != nil {
-		err = fmt.Errorf("failed to lock VIN record: %w", err)
-	} else {
-		err = fn(tx, current)
-	}
-	if err != nil {
-		if rbErr := tx.Rollback(); rbErr != nil {
-			w.logger.Error().Err(rbErr).Str(logfields.VIN, vin).Msg("Failed to roll back transaction")
-		}
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-	return nil
+	return withLockedRecord(ctx, w.dbs, w.logger, vin, fn)
 }

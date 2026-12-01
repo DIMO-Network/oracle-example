@@ -645,3 +645,16 @@ func (s *VehicleControllerTestSuite) TestSubmitMintWithADeadJob() {
 	s.Equal(onboarding.OnboardingStatusMintFailure, s.loadVin(ownerTestVIN).OnboardingStatus, "recovery failed the dead mint")
 	s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 1, "only the dead job")
 }
+
+// TestVerifyJobsAreUniquePerVIN: submitting a VIN's verification twice queued two
+// verify jobs, which raced each other's saves. A VIN has one verify job queued or
+// working now.
+func (s *VehicleControllerTestSuite) TestVerifyJobsAreUniquePerVIN() {
+	appA := s.ownerTestApp(walletA)
+	for range 2 {
+		status, body := s.do(appA, "POST", "/vehicle/verify", verifyBody(ownerTestVIN))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Contains(body, `"status":"Pending"`)
+	}
+	s.Len(s.queuedJobs(onboarding.VerifyArgs{}.Kind()), 1)
+}

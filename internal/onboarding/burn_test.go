@@ -3,6 +3,7 @@ package onboarding
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	registry "github.com/DIMO-Network/go-transactions/contracts"
 	"github.com/DIMO-Network/go-zerodev"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
+	"github.com/DIMO-Network/shared/pkg/db"
 	"github.com/riverqueue/river"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -143,4 +145,21 @@ func TestDisconnectSavesItsFailures(t *testing.T) {
 		w := &DeleteWorker{logger: zerolog.Nop(), dbs: pdb}
 		require.Error(t, w.update(ctx, record, DeleteArgs{VIN: record.Vin}, boil.Whitelist(dbmodels.VinColumns.VehicleTokenID)))
 	})
+}
+
+// refuseStatus makes the database refuse to save the status on any record, as a
+// failing save would.
+func refuseStatus(t *testing.T, pdb *db.Store, status int) {
+	t.Helper()
+	_, err := pdb.DBS().Writer.ExecContext(context.Background(), fmt.Sprintf(`
+		CREATE FUNCTION refuse_status() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.onboarding_status = %d THEN
+				RAISE EXCEPTION 'status refused';
+			END IF;
+			RETURN NEW;
+		END
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER refuse_status BEFORE UPDATE ON vins FOR EACH ROW EXECUTE FUNCTION refuse_status();`, status))
+	require.NoError(t, err)
 }

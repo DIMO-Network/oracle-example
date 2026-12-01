@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/models"
@@ -19,7 +20,7 @@ import (
 )
 
 type VerifyArgs struct {
-	VIN         string `json:"vin"`
+	VIN         string `json:"vin" river:"unique"`
 	CountryCode string `json:"countryCode"`
 	// Owner is the wallet that submitted the VIN for verification.
 	Owner common.Address `json:"owner"`
@@ -35,11 +36,15 @@ func (a VerifyArgs) Kind() string {
 // taking the VIN over, and which raced the owner's own resubmissions.
 const VerifyMaxAttempts = 3
 
+// InsertOpts: a VIN has one verify job queued or working at a time. A second
+// one, from a resubmit say, is skipped as a duplicate: two would race each other's
+// saves.
 func (VerifyArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		MaxAttempts: VerifyMaxAttempts,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: false,
+			ByArgs:  true,
+			ByState: liveJobStates,
 		},
 	}
 }
@@ -83,18 +88,20 @@ func (w *VerifyWorker) Work(ctx context.Context, job *river.Job[VerifyArgs]) err
 	}
 
 	w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Str(logfields.CountryCode, job.Args.CountryCode).Msgf("Onboarding status: %d", record.OnboardingStatus)
-	if record.OnboardingStatus == OnboardingStatusVendorValidationSuccess {
+	// A record verified already, or past verification, is left alone: verifying it
+	// again would move a minted record back to verified.
+	if IsVerified(record.OnboardingStatus) || record.VehicleTokenID.Valid {
 		w.logger.Debug().Str(logfields.VIN, job.Args.VIN).Str(logfields.CountryCode, job.Args.CountryCode).Msg("Verification already done, skipping")
 		return nil
 	}
 
-	err = w.DecodeVinAndUpdate(record, job.Args)
+	err = w.DecodeVinAndUpdate(ctx, record, job.Args)
 	if err != nil {
 		return err
 	}
 
 	// Validate with external Vendor
-	err = w.ValidateWithExternalVendorAndUpdate(record, job.Args)
+	err = w.ValidateWithExternalVendorAndUpdate(ctx, record, job.Args)
 	if err != nil {
 		return err
 	}
@@ -130,14 +137,21 @@ func (w *VerifyWorker) GetOrCreateVinRecord(ctx context.Context, args VerifyArgs
 	return vin, nil
 }
 
-func (w *VerifyWorker) DecodeVinAndUpdate(record *dbmodels.Vin, args VerifyArgs) error {
-	// make sure we save status update (and possible new DD)
-	defer (func() { _ = w.update(record, args) })()
+func (w *VerifyWorker) DecodeVinAndUpdate(ctx context.Context, record *dbmodels.Vin, args VerifyArgs) (err error) {
+	// make sure we save status update (and possible new DD); a failed save fails
+	// the job, unless it failed already
+	defer (func() {
+		if saveErr := w.save(ctx, record, args); err == nil {
+			err = saveErr
+		}
+	})()
 
 	if record.OnboardingStatus < OnboardingStatusDecodingSuccess || record.DeviceDefinitionID.IsZero() || len(record.DeviceDefinitionID.String) == 0 {
 		w.logger.Debug().Str(logfields.VIN, args.VIN).Str(logfields.CountryCode, args.CountryCode).Msg("Decoding VIN")
 		record.OnboardingStatus = OnboardingStatusDecodingPending
-		_ = w.update(record, args)
+		if err := w.save(ctx, record, args); err != nil {
+			return err
+		}
 
 		decoded, err := w.dd.DecodeVin(args.VIN, args.CountryCode)
 		if err != nil {
@@ -163,9 +177,14 @@ func (w *VerifyWorker) DecodeVinAndUpdate(record *dbmodels.Vin, args VerifyArgs)
 	return nil
 }
 
-func (w *VerifyWorker) ValidateWithExternalVendorAndUpdate(record *dbmodels.Vin, args VerifyArgs) error {
-	// make sure we save status update (and possible new DD)
-	defer (func() { _ = w.update(record, args) })()
+func (w *VerifyWorker) ValidateWithExternalVendorAndUpdate(ctx context.Context, record *dbmodels.Vin, args VerifyArgs) (err error) {
+	// make sure we save status update; a failed save fails the job, unless it
+	// failed already
+	defer (func() {
+		if saveErr := w.save(ctx, record, args); err == nil {
+			err = saveErr
+		}
+	})()
 
 	w.logger.Debug().Str(logfields.VIN, record.Vin).Msg("Validating with external vendor")
 
@@ -214,10 +233,28 @@ func (w *VerifyWorker) getOrWaitForDeviceDefinition(deviceDefinitionID string) (
 	return nil, errors.New("device definition not found")
 }
 
-func (w *VerifyWorker) update(record *dbmodels.Vin, args VerifyArgs) error {
-	_, err := record.Update(context.Background(), w.dbs.DBS().Writer, boil.Infer())
+// save saves the columns verification sets, the status and device definition,
+// with the record locked, if the record is still being verified by the job's
+// owner: another wallet may have taken the onboarding over, or the record may
+// have moved past verification since the job read it. Either cancels the job,
+// with nothing saved.
+func (w *VerifyWorker) save(ctx context.Context, record *dbmodels.Vin, args VerifyArgs) error {
+	saveCtx, cancel := saveContext(ctx)
+	defer cancel()
+
+	err := withLockedRecord(saveCtx, w.dbs, w.logger, record.Vin, func(tx *sql.Tx, current *dbmodels.Vin) error {
+		if err := checkJobOwner(current, args.Owner); err != nil {
+			return err
+		}
+		if IsVerified(current.OnboardingStatus) || current.VehicleTokenID.Valid {
+			return river.JobCancel(fmt.Errorf("VIN %s moved past verification while it was verified", record.Vin))
+		}
+		_, err := record.Update(saveCtx, tx, boil.Whitelist(dbmodels.VinColumns.OnboardingStatus, dbmodels.VinColumns.DeviceDefinitionID))
+		return err
+	})
 	if err != nil {
-		w.logger.Error().Err(err).Msg("Failed to update VIN record")
+		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to update VIN record")
+		return fmt.Errorf("failed to update VIN record: %w", err)
 	}
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Msg("VIN record updated")
