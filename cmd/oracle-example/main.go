@@ -229,20 +229,30 @@ func createRiverClientWithWorkersAndPool(ctx context.Context, logger zerolog.Log
 
 	logger.Debug().Msg("DB pool for workers created")
 
-	riverClient, err := river.NewClient(riverpgxv5.New(dbPool), &river.Config{
-		Queues: map[string]river.QueueConfig{
-			river.QueueDefault: {MaxWorkers: 100},
-		},
-		Workers:      workers,
-		ErrorHandler: onboarding.NewJobErrorHandler(logger),
-		PeriodicJobs: []*river.PeriodicJob{onboarding.NewMintRecoveryPeriodicJob()},
-	})
+	riverClient, err := river.NewClient(riverpgxv5.New(dbPool), riverConfig(logger, workers))
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to create river client")
 		return nil, nil, nil, err
 	}
 
 	return riverClient, workers, dbPool, err
+}
+
+// riverConfig configures the River client that runs the onboarding jobs.
+func riverConfig(logger zerolog.Logger, workers *river.Workers) *river.Config {
+	return &river.Config{
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: 100},
+		},
+		Workers:      workers,
+		ErrorHandler: onboarding.NewJobErrorHandler(logger),
+		PeriodicJobs: []*river.PeriodicJob{onboarding.NewMintRecoveryPeriodicJob()},
+		// A job a killed pod left running is discarded when mint recovery takes it
+		// for dead, instead of an hour on: until then a dead mint job holds its
+		// VIN's unique mint job slot, and a new mint can't be queued. It's longer
+		// than every worker's timeout.
+		RescueStuckJobsAfter: onboarding.MintJobDeadAfter,
+	}
 }
 
 func runRiver(ctx context.Context, logger zerolog.Logger, riverClient *river.Client[pgx.Tx], group *errgroup.Group) {

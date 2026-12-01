@@ -392,7 +392,7 @@ func TestMintKilledBeforeSending(t *testing.T) {
 	require.Equal(t, OnboardingStatusConnectSuccess, k.record(args.VIN).OnboardingStatus, "a live job's mint is left alone")
 
 	// The periodic job finds it once the job is dead.
-	require.NoError(t, recovery.RecoverAll(k.ctx, runningJob(40*time.Minute)))
+	require.NoError(t, recovery.RecoverAll(k.ctx, runningJob(50*time.Minute)))
 	require.Equal(t, OnboardingStatusMintFailure, k.record(args.VIN).OnboardingStatus, "the VIN can be minted again")
 	require.Contains(t, k.logs.String(), "Mint job died before sending its mint")
 	require.Contains(t, k.logs.String(), args.VIN)
@@ -444,7 +444,7 @@ func TestMintKilledAfterSending(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, sdAddress, address, "the saved wallet index is the sent SD's")
 
-			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(40*time.Minute), killed))
+			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(50*time.Minute), killed))
 			k.requireMintedOnce(args.VIN, chain, sdAddress)
 			require.Contains(t, k.logs.String(), "Mint job died after sending its mint, and the mint landed")
 
@@ -477,7 +477,7 @@ func TestMintKilledAfterSending(t *testing.T) {
 			require.NoError(t, recovery.Recover(k.ctx, runningJob(time.Minute), killed))
 			require.Equal(t, OnboardingStatusMintPending, k.record(args.VIN).OnboardingStatus, "a live job's mint is left alone")
 
-			require.NoError(t, recovery.Recover(k.ctx, runningJob(40*time.Minute), killed))
+			require.NoError(t, recovery.Recover(k.ctx, runningJob(50*time.Minute), killed))
 			recovered := k.record(args.VIN)
 			require.Equal(t, OnboardingStatusMintFailure, recovered.OnboardingStatus, "the VIN can be minted again")
 			require.Equal(t, killed.WalletIndex, recovered.WalletIndex, "with the same SD wallet index")
@@ -494,7 +494,7 @@ func TestMintKilledAfterSending(t *testing.T) {
 			args, vehicleTokenID := newRecord(k)
 			chain := newFakeChain()
 			killed, sdAddress := k.killAtSend(args, chain, false)
-			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(40*time.Minute), killed))
+			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(50*time.Minute), killed))
 			require.Equal(t, OnboardingStatusMintFailure, k.record(args.VIN).OnboardingStatus)
 
 			// The killed job's user operation lands late, before the next mint.
@@ -512,7 +512,7 @@ func TestMintKilledAfterSending(t *testing.T) {
 			args, vehicleTokenID := newRecord(k)
 			chain := newFakeChain()
 			killed, sdAddress := k.killAtSend(args, chain, false)
-			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(40*time.Minute), killed))
+			require.NoError(t, k.recoveryOn(chain).Recover(k.ctx, runningJob(50*time.Minute), killed))
 
 			// The killed job's user operation lands between the next job's chain
 			// check and its send: the registry rejects the second mint of the address.
@@ -618,7 +618,7 @@ func TestMintRecoveryReadsRiverJobs(t *testing.T) {
 	require.NoError(t, recovery.Recover(k.ctx, client, record))
 	require.Equal(t, OnboardingStatusConnectSuccess, k.record(args.VIN).OnboardingStatus, "a running job is live")
 
-	setRunning(40 * time.Minute)
+	setRunning(50 * time.Minute)
 	require.NoError(t, recovery.Recover(k.ctx, client, record))
 	require.Equal(t, OnboardingStatusMintFailure, k.record(args.VIN).OnboardingStatus, "a job running past its timeout is dead")
 }
@@ -775,4 +775,14 @@ func TestTakeoverCancelsAStartedMint(t *testing.T) {
 		require.ErrorAs(t, err, &cancelled)
 		require.False(t, k.record(args.VIN).WalletIndex.Valid)
 	})
+}
+
+// TestMintJobDeadAfterHasSlack: a mint job was taken for dead 5 minutes past its
+// timeout, though a mint it sent just before then polls for its receipt for 4
+// minutes, and each of those calls can take up to rpcTimeout. It's 10 minutes now.
+func TestMintJobDeadAfterHasSlack(t *testing.T) {
+	live, err := mintJobLive(context.Background(), runningJob(MintJobTimeout+8*time.Minute), "ABCDEFG1234500001")
+	require.NoError(t, err)
+	require.True(t, live)
+	require.Greater(t, WalletIndexCoolDown, MintJobDeadAfter)
 }

@@ -25,12 +25,15 @@ import (
 // MintJobTimeout is how long River lets a mint job run before cancelling it.
 const MintJobTimeout = 30 * time.Minute
 
-// mintJobDeadAfter is how long after it started a mint job still marked running is
-// taken for dead. A killed pod leaves its job running until River's rescuer
-// discards it an hour on, with no error handler and no log. A live job can't run
-// this long: it sends nothing once past MintJobTimeout, and a mint it sent before
-// then ends within go-zerodev's receipt polling (24 polls 10s apart).
-const mintJobDeadAfter = MintJobTimeout + 5*time.Minute
+// MintJobDeadAfter is how long after it started a mint job still marked running is
+// taken for dead. A killed pod leaves its job running, with no error handler and
+// no log, until River's rescuer discards it; the app sets the rescuer to this
+// too, so a dead job stops holding its VIN's mint job slot as recovery settles
+// its record. A live job can't run this long: it sends nothing once past
+// MintJobTimeout, and a mint it sent before then ends within go-zerodev's receipt
+// polling (24 polls 10s apart), each call bounded by rpcTimeout. The 10 minutes
+// past MintJobTimeout are that and slack.
+const MintJobDeadAfter = MintJobTimeout + 10*time.Minute
 
 // isMintInFlight reports whether the status is one a mint job leaves a record in
 // before the mint is recorded as succeeded or failed: it connects (40-43), then
@@ -57,7 +60,7 @@ func mintJobLive(ctx context.Context, jobs JobLister, vin string) (bool, error) 
 		return false, fmt.Errorf("failed to list mint jobs for VIN %s: %w", vin, err)
 	}
 	for _, job := range list.Jobs {
-		if job.State != rivertype.JobStateRunning || job.AttemptedAt == nil || time.Since(*job.AttemptedAt) < mintJobDeadAfter {
+		if job.State != rivertype.JobStateRunning || job.AttemptedAt == nil || time.Since(*job.AttemptedAt) < MintJobDeadAfter {
 			return true, nil
 		}
 	}
@@ -205,9 +208,9 @@ func RecordChainMint(ctx context.Context, lookup MintLookup, record *dbmodels.Vi
 }
 
 // WalletIndexCoolDown is how long after a VIN's last mint job the SD wallet index
-// of its failed mint is held. It's longer than mintJobDeadAfter, so no job that
-// could still send a mint with the index is left, and a mint one sent has long
-// landed or been dropped.
+// of its failed mint is held. It's well past MintJobDeadAfter, so no job that could
+// still send a mint with the index is left, and a mint one sent has long landed or
+// been dropped.
 const WalletIndexCoolDown = time.Hour
 
 // MintRecovery settles the records of mint jobs that died: a killed pod leaves its
