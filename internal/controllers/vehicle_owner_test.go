@@ -42,11 +42,15 @@ func (s *VehicleControllerTestSuite) ownerTestController(vehicles ...models.Vehi
 	logger := zerolog.Nop()
 	identity := mocks.NewIdentityAPIMock(vehicles, []models.DeviceDefinition{{DeviceDefinitionID: ownerTestDeviceDD}})
 	c := NewVehiclesController(&config.Settings{}, &logger, identity, s.vs, s.river, nil, nil)
-	chain := chainVehicles{}
+	chain, sds := chainVehicles{}, chainSDs{}
 	for _, vehicle := range vehicles {
 		chain[vehicle.TokenID] = true
+		if vehicle.SyntheticDevice.TokenID != 0 {
+			sds[vehicle.SyntheticDevice.TokenID] = true
+		}
 	}
 	c.vehicles = chain
+	c.sds = sds
 	return c
 }
 
@@ -57,6 +61,7 @@ func (s *VehicleControllerTestSuite) appFor(wallet common.Address, c *VehicleCon
 	app.Post("/vehicle/verify", auth, c.SubmitVerificationForVins)
 	app.Get("/vehicle/mint", auth, c.GetMintDataForVins)
 	app.Post("/vehicle/mint", auth, c.SubmitMintDataForVins)
+	app.Get("/vehicle/disconnect", auth, c.GetDisconnectDataForVins)
 	app.Post("/vehicle/disconnect", auth, c.SubmitDisconnectDataForVins)
 	app.Post("/vehicle/delete", auth, c.SubmitDeleteDataForVins)
 	app.Post("/vehicle/register", auth, c.RegisterVehicle)
@@ -704,4 +709,63 @@ func (s *VehicleControllerTestSuite) TestBurnJobsAreUniquePerVIN() {
 	}
 	s.Len(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), 1)
 	s.Len(s.queuedJobs(onboarding.DeleteArgs{}.Kind()), 1)
+}
+
+// chainSDs is the chain as an SD lookup sees it: the SDs in it are minted.
+type chainSDs map[int64]bool
+
+func (c chainSDs) SDOnChain(_ context.Context, sdTokenID int64, _ *common.Address) (bool, error) {
+	return c[sdTokenID], nil
+}
+
+// TestDisconnectSettlesABurnedSD: a disconnect whose SD burn landed but wasn't
+// recorded left the record at BurnSDFailure, or at DisconnectSuccess if its final
+// save failed, with the burned SD. Once identity-api indexed the burn, getting
+// the VIN's disconnect data answered 400 "TokenIDs mismatch", and nothing moved
+// the record on. Getting the data or submitting the disconnect records the SD
+// burned now, if the chain no longer has it.
+func (s *VehicleControllerTestSuite) TestDisconnectSettlesABurnedSD() {
+	// Wallet A owns vehicles 100 to 102, whose SDs were burned.
+	appA := s.ownerTestApp(walletA,
+		ownedVehicle(ownerTestVehicle, walletA, 0), ownedVehicle(ownerTestVehicle+1, walletA, 0), ownedVehicle(ownerTestVehicle+2, walletA, 0))
+	unrecordedBurn := func(vin string, vehicle int64, status int) {
+		s.insertVin(&dbmodels.Vin{
+			Vin:              vin,
+			OnboardingStatus: status,
+			OwnerAddress:     null.StringFrom(walletA.Hex()),
+			VehicleTokenID:   null.Int64From(vehicle),
+			SyntheticTokenID: null.Int64From(vehicle + 100),
+			WalletIndex:      null.Int64From(vehicle),
+		})
+	}
+	requireBurned := func(vin string) {
+		record := s.loadVin(vin)
+		s.Equal(onboarding.OnboardingStatusBurnSDSuccess, record.OnboardingStatus)
+		s.False(record.SyntheticTokenID.Valid)
+		s.False(record.WalletIndex.Valid)
+	}
+
+	s.Run("getting the disconnect data of a failed burn that landed", func() {
+		unrecordedBurn("ABCDEFG1234567891", ownerTestVehicle, onboarding.OnboardingStatusBurnSDFailure)
+		status, body := s.do(appA, "GET", "/vehicle/disconnect?vins=ABCDEFG1234567891", "")
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.NotContains(body, "ABCDEFG1234567891", "it needs no disconnect data")
+		requireBurned("ABCDEFG1234567891")
+	})
+
+	s.Run("getting the disconnect data of a burn whose save failed", func() {
+		unrecordedBurn("ABCDEFG1234567892", ownerTestVehicle+1, onboarding.OnboardingStatusDisconnectSuccess)
+		status, body := s.do(appA, "GET", "/vehicle/disconnect?vins=ABCDEFG1234567892", "")
+		s.Require().Equal(fiber.StatusOK, status, body)
+		requireBurned("ABCDEFG1234567892")
+	})
+
+	s.Run("submitting the disconnect of a failed burn that landed", func() {
+		unrecordedBurn("ABCDEFG1234567893", ownerTestVehicle+2, onboarding.OnboardingStatusBurnSDFailure)
+		status, body := s.do(appA, "POST", "/vehicle/disconnect", userOperationBody("vinDisconnectData", "ABCDEFG1234567893"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		s.Contains(body, `"status":"Success"`)
+		requireBurned("ABCDEFG1234567893")
+		s.Empty(s.queuedJobs(onboarding.DisconnectArgs{}.Kind()), "nothing is left to burn")
+	})
 }

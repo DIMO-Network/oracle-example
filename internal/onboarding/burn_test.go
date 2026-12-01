@@ -14,6 +14,7 @@ import (
 	"github.com/DIMO-Network/go-zerodev"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/shared/pkg/db"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/riverqueue/river"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -279,4 +280,54 @@ func TestStaleBurnJobKeepsTheBurn(t *testing.T) {
 		require.Equal(t, OnboardingStatusBurnVehicleSuccess, record.OnboardingStatus)
 		require.False(t, record.VehicleTokenID.Valid, "the burned vehicle isn't written back")
 	})
+}
+
+// sdChain is the chain as an SD lookup sees it: the SDs in it are minted.
+type sdChain map[int64]bool
+
+func (c sdChain) SDOnChain(_ context.Context, sdTokenID int64, _ *common.Address) (bool, error) {
+	return c[sdTokenID], nil
+}
+
+// TestFailedBurnSettlesAgainstTheChain: a disconnect whose SD burn landed, but
+// whose result couldn't be read, left the record at BurnSDFailure with the burned
+// SD. Once identity-api indexed the burn, the VIN's disconnect data no longer
+// matched, and nothing moved the record on. A failed burn is settled against the
+// chain now: an SD gone from chain is recorded burned.
+func TestFailedBurnSettlesAgainstTheChain(t *testing.T) {
+	ctx := context.Background()
+	pdb, settings := startTestDatabase(t)
+
+	testCases := []struct {
+		name       string
+		vin        string
+		vehicle    int64
+		tr         *burnTransactor
+		sdOnChain  bool
+		wantStatus int
+	}{
+		{name: "an unreadable burn that landed", vin: "ABCDEFG1234560031", vehicle: 151, tr: &burnTransactor{resultErr: errNoBurnResult}, wantStatus: OnboardingStatusBurnSDSuccess},
+		{name: "an unreadable burn that didn't land", vin: "ABCDEFG1234560032", vehicle: 152, tr: &burnTransactor{resultErr: errNoBurnResult}, sdOnChain: true, wantStatus: OnboardingStatusBurnSDFailure},
+		{name: "a burn of an SD burned already", vin: "ABCDEFG1234560033", vehicle: 153, tr: &burnTransactor{sendErr: errors.New("ERC721: invalid token ID")}, wantStatus: OnboardingStatusBurnSDSuccess},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			insertRecord(t, pdb, connectedRecord(tc.vin, tc.vehicle))
+			sd := tc.vehicle + 1000
+			w := &DisconnectWorker{settings: &settings, logger: zerolog.Nop(), dbs: pdb, tr: tc.tr, chain: sdChain{sd: tc.sdOnChain}, vendor: &fakeVendor{}}
+
+			err := w.Work(ctx, &river.Job[DisconnectArgs]{Args: DisconnectArgs{VIN: tc.vin}})
+
+			record := findRecord(t, pdb, tc.vin)
+			require.Equal(t, tc.wantStatus, record.OnboardingStatus)
+			if tc.wantStatus == OnboardingStatusBurnSDSuccess {
+				require.NoError(t, err)
+				require.False(t, record.SyntheticTokenID.Valid)
+				require.False(t, record.WalletIndex.Valid)
+			} else {
+				require.Error(t, err)
+				require.Equal(t, null.Int64From(sd), record.SyntheticTokenID, "the disconnect can be submitted again")
+			}
+		})
+	}
 }

@@ -44,8 +44,18 @@ var liveJobStates = []rivertype.JobState{
 
 // HasLiveJob reports whether a verify or mint job for the VIN is queued or working.
 func HasLiveJob(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+	return hasLiveJob(ctx, jobs, vin, VerifyArgs{}.Kind(), OnboardingArgs{}.Kind())
+}
+
+// HasLiveDisconnectJob reports whether a disconnect job for the VIN is queued or
+// working.
+func HasLiveDisconnectJob(ctx context.Context, jobs JobLister, vin string) (bool, error) {
+	return hasLiveJob(ctx, jobs, vin, DisconnectArgs{}.Kind())
+}
+
+func hasLiveJob(ctx context.Context, jobs JobLister, vin string, kinds ...string) (bool, error) {
 	list, err := jobs.JobList(ctx, river.NewJobListParams().
-		Kinds(VerifyArgs{}.Kind(), OnboardingArgs{}.Kind()).
+		Kinds(kinds...).
 		States(liveJobStates...).
 		Where("args->>'vin' = @vin", river.NamedArgs{"vin": vin}).
 		First(1))

@@ -52,6 +52,7 @@ type DisconnectWorker struct {
 	identity service.IdentityAPI
 	dbs      *db.Store
 	tr       sdBurnTransactor
+	chain    SDLookup
 	ws       service.SDWalletsAPI
 	m        sync.RWMutex
 	vendor   VendorOnboardingAPI
@@ -66,6 +67,7 @@ func NewDisconnectWorker(settings *config.Settings, logger zerolog.Logger, ident
 		identity: identity,
 		dbs:      dbs,
 		tr:       tr,
+		chain:    NewRegistrySDLookup(tr),
 		ws:       ws,
 		vendor:   vendor,
 	}
@@ -192,18 +194,15 @@ func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels
 	if err != nil {
 		w.m.Unlock()
 		w.logger.Error().Err(err).Msg("Failed to Burn SD")
-		record.OnboardingStatus = OnboardingStatusBurnSDFailure
-		return nil, err
+		return w.settleFailedBurn(ctx, record, args, err)
 	}
 
 	result, err := w.tr.GetBurnSDByOwnerResult(opResult)
 	w.m.Unlock()
 	if err != nil {
-		// The burn was sent, but its result can't be read. The record keeps its SD
-		// and SD wallet index, so the disconnect can be submitted again.
+		// The burn was sent, but its result can't be read: it may have landed.
 		w.logger.Error().Err(err).Msg("Failed to get burn SD result")
-		record.OnboardingStatus = OnboardingStatusBurnSDFailure
-		return nil, err
+		return w.settleFailedBurn(ctx, record, args, err)
 	}
 
 	record.WalletIndex = null.NewInt64(0, false)
@@ -212,6 +211,37 @@ func (w *DisconnectWorker) BurnSDAndUpdate(ctx context.Context, record *dbmodels
 
 	w.logger.Debug().Str(logfields.VIN, args.VIN).Int64("syntheticDeviceTokenId", result.SyntheticDeviceNode.Int64()).Msg("SD burned")
 
+	return record, nil
+}
+
+// settleFailedBurn settles a burn that failed, or whose result couldn't be read,
+// against the chain. An SD the chain no longer has was burned, by this burn or an
+// earlier one: the record is marked burned, with its SD and SD wallet index
+// cleared. Left at BurnSDFailure, it would be stuck: once identity-api indexes
+// the burn, the disconnect data for it no longer matches. An SD still on chain,
+// or a lookup that fails, leaves the record at BurnSDFailure, with its SD, so the
+// disconnect can be submitted again.
+func (w *DisconnectWorker) settleFailedBurn(ctx context.Context, record *dbmodels.Vin, args DisconnectArgs, burnErr error) (*dbmodels.Vin, error) {
+	record.OnboardingStatus = OnboardingStatusBurnSDFailure
+	if w.chain == nil {
+		return nil, burnErr
+	}
+	lookupCtx, cancel := saveContext(ctx)
+	defer cancel()
+	burned, err := SDBurned(lookupCtx, w.chain, w.ws, record)
+	if err != nil {
+		w.logger.Error().Err(err).Str(logfields.VIN, args.VIN).Msg("Failed to look the SD up on chain; left the burn failed.")
+		return nil, burnErr
+	}
+	if !burned {
+		return nil, burnErr
+	}
+
+	w.logger.Warn().AnErr("burnError", burnErr).Str(logfields.VIN, args.VIN).Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
+		Msg("Burn didn't report its result, but the SD is gone from chain; recorded it burned.")
+	record.WalletIndex = null.Int64{}
+	record.SyntheticTokenID = null.Int64{}
+	record.OnboardingStatus = OnboardingStatusBurnSDSuccess
 	return record, nil
 }
 

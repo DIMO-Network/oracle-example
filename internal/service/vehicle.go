@@ -356,6 +356,24 @@ func (ds *Vehicle) ClaimVin(ctx context.Context, vin *dbmodels.Vin, owner common
 	return true, nil
 }
 
+// SettleBurnedSD records the VIN's SD as burned: BurnSDSuccess, with its SD and SD
+// wallet index cleared, if its status in the database is still fromStatus. It
+// reports whether it did.
+func (ds *Vehicle) SettleBurnedSD(ctx context.Context, vin string, fromStatus, burnedStatus int) (bool, error) {
+	settled, err := dbmodels.Vins(
+		dbmodels.VinWhere.Vin.EQ(vin),
+		dbmodels.VinWhere.OnboardingStatus.EQ(fromStatus),
+	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
+		dbmodels.VinColumns.OnboardingStatus: burnedStatus,
+		dbmodels.VinColumns.SyntheticTokenID: null.Int64{},
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to settle the burned SD of VIN %s: %w", vin, err)
+	}
+	return settled == 1, nil
+}
+
 // UpdateEnrollmentStatus updates the enrollment status and external ID of a VIN record.
 func (ds *Vehicle) UpdateEnrollmentStatus(ctx context.Context, vin, status, externalID string, error *models.OperationError) error {
 	tx, err := ds.pdb.DBS().Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})

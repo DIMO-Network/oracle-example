@@ -85,6 +85,46 @@ func (v *VehicleController) canTakeOver(ctx context.Context, record *dbmodels.Vi
 	return v.mintRecovery.ReleasableWalletIndex(ctx, v.riverClient, record)
 }
 
+// settleBurnedSD records the SD of a record a disconnect left short of burned as
+// burned, if the chain no longer has it, and reports whether it did. A disconnect
+// whose burn landed without its result read, or whose final save failed, leaves
+// its record at BurnSDFailure or DisconnectSuccess with an SD the chain no longer
+// has, and once identity-api indexes the burn, the record's disconnect data no
+// longer matches: nothing moved it on. A record at DisconnectSuccess is settled
+// only while no disconnect job is working on it.
+func (v *VehicleController) settleBurnedSD(ctx context.Context, record *dbmodels.Vin) (bool, error) {
+	status := record.OnboardingStatus
+	if !record.SyntheticTokenID.Valid || v.sds == nil ||
+		(status != onboarding.OnboardingStatusBurnSDFailure && status != onboarding.OnboardingStatusDisconnectSuccess) {
+		return false, nil
+	}
+	if status == onboarding.OnboardingStatusDisconnectSuccess {
+		if v.riverClient == nil {
+			return false, nil
+		}
+		live, err := onboarding.HasLiveDisconnectJob(ctx, v.riverClient, record.Vin)
+		if err != nil || live {
+			return false, err
+		}
+	}
+
+	burned, err := onboarding.SDBurned(ctx, v.sds, v.ws, record)
+	if err != nil || !burned {
+		return false, err
+	}
+	settled, err := v.vs.SettleBurnedSD(ctx, record.Vin, status, onboarding.OnboardingStatusBurnSDSuccess)
+	if err != nil || !settled {
+		return false, err
+	}
+
+	v.logger.Warn().Str(logfields.VIN, record.Vin).Int("onboardingStatus", status).Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
+		Msg("SD of the VIN's disconnect is gone from chain. Recorded it burned.")
+	record.OnboardingStatus = onboarding.OnboardingStatusBurnSDSuccess
+	record.SyntheticTokenID = null.Int64{}
+	record.WalletIndex = null.Int64{}
+	return true, nil
+}
+
 // vehicleBurned reports whether the record's minted vehicle was burned since its
 // mint, by its owner deleting it outside this oracle say. The record would block
 // the VIN for good, so the VIN's onboarding is restarted, to be minted again with

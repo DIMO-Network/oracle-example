@@ -44,6 +44,7 @@ type VehicleController struct {
 	tr           *transactions.Client
 	mintRecovery *onboarding.MintRecovery
 	vehicles     onboarding.VehicleLookup
+	sds          onboarding.SDLookup
 }
 
 func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, identity service.IdentityAPI, vs *service.Vehicle, riverClient *river.Client[pgx.Tx], ws service.SDWalletsAPI, tr *transactions.Client) *VehicleController {
@@ -59,6 +60,7 @@ func NewVehiclesController(settings *config.Settings, logger *zerolog.Logger, id
 	if tr != nil {
 		c.mintRecovery = onboarding.NewMintRecovery(*logger, onboarding.NewRegistryMintLookup(tr), ws, vs)
 		c.vehicles = onboarding.NewRegistryVehicleLookup(tr)
+		c.sds = onboarding.NewRegistrySDLookup(tr)
 	}
 	return c
 }
@@ -1323,6 +1325,19 @@ func (v *VehicleController) GetDisconnectDataForVins(c *fiber.Ctx) error {
 			fullyConnectedIdentity := identityVehicle.TokenID == dbVin.VehicleTokenID.Int64 && identityVehicle.SyntheticDevice.TokenID == dbVin.SyntheticTokenID.Int64
 
 			if !fullyConnectedIdentity {
+				// The SD may have been burned by a disconnect that didn't record it: the
+				// VIN is disconnected, and needs no disconnect data.
+				settled, err := v.settleBurnedSD(c.Context(), dbVin)
+				if err != nil {
+					localLog.Error().Err(err).Str(logfields.VIN, dbVin.Vin).Msg("Failed to settle the VIN's burned SD")
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to check the VINs' SDs",
+					})
+				}
+				if settled {
+					continue
+				}
+
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 					"error": "TokenIDs mismatch",
 				})
@@ -1432,6 +1447,24 @@ func (v *VehicleController) SubmitDisconnectDataForVins(c *fiber.Ctx) error {
 
 		for _, disconnect := range validVinsDisconnectData {
 			dbVin := indexedDbVins[disconnect.Vin]
+
+			// A disconnect that burned the SD without recording it left the record
+			// short of burned: it's recorded burned, and nothing is submitted.
+			settled, err := v.settleBurnedSD(c.Context(), dbVin)
+			if err != nil {
+				localLog.Error().Err(err).Str(logfields.VIN, disconnect.Vin).Msg("Failed to settle the VIN's burned SD")
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"error": "Failed to check the VINs' SDs",
+				})
+			}
+			if settled {
+				statuses = append(statuses, VinStatus{
+					Vin:     disconnect.Vin,
+					Status:  onboarding.GetDisconnectStatus(dbVin.OnboardingStatus),
+					Details: onboarding.GetDetailedStatus(dbVin.OnboardingStatus),
+				})
+				continue
+			}
 
 			if v.canSubmitDisconnectJob(dbVin) {
 				localLog.Debug().Str(logfields.VIN, disconnect.Vin).Msg("Submitting disconnect job")

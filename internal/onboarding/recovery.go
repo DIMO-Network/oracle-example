@@ -8,6 +8,7 @@ import (
 
 	"github.com/DIMO-Network/go-transactions"
 	registry "github.com/DIMO-Network/go-transactions/contracts"
+	"github.com/DIMO-Network/go-transactions/contracts/sdid"
 	"github.com/DIMO-Network/go-transactions/contracts/vehicleid"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/service"
@@ -126,10 +127,39 @@ type VehicleLookup interface {
 	VehicleExists(ctx context.Context, vehicleTokenID int64) (bool, error)
 }
 
+// SDLookup tells whether a synthetic device is still on chain.
+type SDLookup interface {
+	// SDOnChain reports whether the SD is still minted: whether the registry still
+	// maps its address, if given, to an SD, and its NFT still exists. A burned SD
+	// does neither.
+	SDOnChain(ctx context.Context, sdTokenID int64, sdAddress *common.Address) (bool, error)
+}
+
+// SDBurned reports whether the record's SD is gone from chain. The registry is
+// asked for the SD with its SD wallet index's address, as mint recovery does, and
+// the SD's NFT is looked up. wallets may be nil, for an SD looked up by its NFT
+// only.
+func SDBurned(ctx context.Context, lookup SDLookup, wallets service.SDWalletsAPI, record *dbmodels.Vin) (bool, error) {
+	var sdAddress *common.Address
+	if record.WalletIndex.Valid && wallets != nil {
+		address, err := wallets.GetAddress(uint32(record.WalletIndex.Int64))
+		if err != nil {
+			return false, fmt.Errorf("failed to get the SD address of wallet index %d: %w", record.WalletIndex.Int64, err)
+		}
+		sdAddress = &address
+	}
+	onChain, err := lookup.SDOnChain(ctx, record.SyntheticTokenID.Int64, sdAddress)
+	if err != nil {
+		return false, err
+	}
+	return !onChain, nil
+}
+
 type registryMintLookup struct {
 	chain                    ethereum.ContractCaller
 	registry                 *registry.Registry
 	vehicleID                *vehicleid.Vehicleid
+	syntheticDeviceID        *sdid.Sdid
 	registryAddress          common.Address
 	vehicleIDAddress         common.Address
 	syntheticDeviceIDAddress common.Address
@@ -138,6 +168,12 @@ type registryMintLookup struct {
 // NewRegistryMintLookup reads mints from the DIMO registry the transactions client
 // mints through, over the client's RPC connection.
 func NewRegistryMintLookup(tr *transactions.Client) MintLookup {
+	return newRegistryMintLookup(tr)
+}
+
+// NewRegistrySDLookup reads SDs from the registry and the SD NFT contract the
+// transactions client mints, over the client's RPC connection.
+func NewRegistrySDLookup(tr *transactions.Client) SDLookup {
 	return newRegistryMintLookup(tr)
 }
 
@@ -152,10 +188,40 @@ func newRegistryMintLookup(tr *transactions.Client) *registryMintLookup {
 		chain:                    ethclient.NewClient(tr.ZerodevClient.RpcClients.Network),
 		registry:                 tr.Registry,
 		vehicleID:                tr.VehicleId,
+		syntheticDeviceID:        tr.SyntheticDeviceId,
 		registryAddress:          tr.RegistryAddress,
 		vehicleIDAddress:         tr.VehicleIdAddress,
 		syntheticDeviceIDAddress: tr.SyntheticDeviceIdAddress,
 	}
+}
+
+func (l *registryMintLookup) SDOnChain(ctx context.Context, sdTokenID int64, sdAddress *common.Address) (bool, error) {
+	if sdAddress != nil {
+		out, err := l.call(ctx, l.registry.PackGetSyntheticDeviceIdByAddress(*sdAddress))
+		if err != nil {
+			return false, fmt.Errorf("failed to look up the SD with address %s: %w", sdAddress.Hex(), err)
+		}
+		id, err := l.registry.UnpackGetSyntheticDeviceIdByAddress(out)
+		if err != nil {
+			return false, fmt.Errorf("failed to read the SD with address %s: %w", sdAddress.Hex(), err)
+		}
+		if id.Sign() == 0 {
+			return false, nil
+		}
+		if id.Int64() != sdTokenID {
+			return false, fmt.Errorf("SD address %s is SD %s's, not SD %d's", sdAddress.Hex(), id, sdTokenID)
+		}
+	}
+
+	out, err := l.chain.CallContract(ctx, ethereum.CallMsg{To: &l.syntheticDeviceIDAddress, Data: l.syntheticDeviceID.PackExists(big.NewInt(sdTokenID))}, (*big.Int)(nil))
+	if err != nil {
+		return false, fmt.Errorf("failed to look up SD %d: %w", sdTokenID, err)
+	}
+	exists, err := l.syntheticDeviceID.UnpackExists(out)
+	if err != nil {
+		return false, fmt.Errorf("failed to read SD %d: %w", sdTokenID, err)
+	}
+	return exists, nil
 }
 
 func (l *registryMintLookup) VehicleExists(ctx context.Context, vehicleTokenID int64) (bool, error) {
