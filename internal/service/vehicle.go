@@ -314,19 +314,25 @@ func (ds *Vehicle) RestartVinIfStatus(ctx context.Context, vin string, fromStatu
 }
 
 // ClaimVin binds the VIN's onboarding to the owner and moves it to status, so the
-// owner verifies it again, if the record is still as the caller read it (its owner
-// and status), and nothing is minted for it or held for a mint: no vehicle token ID
-// and no SD wallet index. It reports whether it did.
+// owner verifies it again, if the record is still as the caller read it (its
+// owner, status and SD wallet index) and no vehicle is minted for it. An SD wallet
+// index the record held for a failed mint is let go: the caller checked that no
+// mint sent with it is going to land. It reports whether it did.
+//
+// It's one conditional update of the record's row, so it's atomic with a mint
+// job's saves, which lock the row and check its owner: whichever lands second
+// finds the record changed.
 func (ds *Vehicle) ClaimVin(ctx context.Context, vin *dbmodels.Vin, owner common.Address, status int) (bool, error) {
 	claimed, err := dbmodels.Vins(
 		dbmodels.VinWhere.Vin.EQ(vin.Vin),
 		dbmodels.VinWhere.OwnerAddress.EQ(vin.OwnerAddress),
 		dbmodels.VinWhere.OnboardingStatus.EQ(vin.OnboardingStatus),
 		dbmodels.VinWhere.VehicleTokenID.IsNull(),
-		dbmodels.VinWhere.WalletIndex.IsNull(),
+		dbmodels.VinWhere.WalletIndex.EQ(vin.WalletIndex),
 	).UpdateAll(ctx, ds.pdb.DBS().Writer, dbmodels.M{
 		dbmodels.VinColumns.OwnerAddress:     null.StringFrom(owner.Hex()),
 		dbmodels.VinColumns.OnboardingStatus: status,
+		dbmodels.VinColumns.WalletIndex:      null.Int64{},
 	})
 	if err != nil {
 		return false, fmt.Errorf("failed to claim VIN record: %w", err)
@@ -337,6 +343,7 @@ func (ds *Vehicle) ClaimVin(ctx context.Context, vin *dbmodels.Vin, owner common
 
 	vin.OwnerAddress = null.StringFrom(owner.Hex())
 	vin.OnboardingStatus = status
+	vin.WalletIndex = null.Int64{}
 	return true, nil
 }
 

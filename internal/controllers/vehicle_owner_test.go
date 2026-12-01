@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/DIMO-Network/oracle-example/internal/config"
 	dbmodels "github.com/DIMO-Network/oracle-example/internal/db/models"
 	"github.com/DIMO-Network/oracle-example/internal/mocks"
 	"github.com/DIMO-Network/oracle-example/internal/models"
 	"github.com/DIMO-Network/oracle-example/internal/onboarding"
+	"github.com/DIMO-Network/oracle-example/internal/service"
 	"github.com/DIMO-Network/oracle-example/internal/test"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofiber/fiber/v2"
@@ -378,4 +380,87 @@ func (s *VehicleControllerTestSuite) TestSubmitMintRecoversADeadMint() {
 	s.Contains(body, `"status":"Pending"`)
 	s.Len(s.queuedJobs(onboarding.OnboardingArgs{}.Kind()), 1, "the dead mint is minted again")
 	s.Equal(onboarding.OnboardingStatusMintFailure, s.loadVin(ownerTestVIN).OnboardingStatus)
+}
+
+// sdMints is the chain as a mint lookup sees it: the SDs minted, by address.
+type sdMints map[common.Address]onboarding.ChainMint
+
+func (m sdMints) MintBySDAddress(_ context.Context, sdAddress common.Address) (*onboarding.ChainMint, error) {
+	if mint, ok := m[sdAddress]; ok {
+		return &mint, nil
+	}
+	return nil, nil
+}
+
+// TestTakeOverAFailedMint: a VIN whose mint failed holds its SD wallet index, so a
+// retry sends the same SD address and the registry lets at most one of the two
+// mints land. Nothing ever let the index go, so if the wallet that verified the
+// VIN gave up, no other wallet could ever onboard it. Another wallet takes it over
+// now once the VIN's last mint job is past the cool-down and the chain has
+// nothing minted with the index; the takeover lets the index go.
+func (s *VehicleControllerTestSuite) TestTakeOverAFailedMint() {
+	logger := zerolog.Nop()
+	wallets := service.NewSDWalletsService(s.ctx, logger, config.Settings{SDWalletsSeed: "cabaabd8c7c7d27347349e48fb11319bc6656cb6cc1bdc717e94dae8db7e6bc2"})
+	chain := sdMints{}
+	c := s.ownerTestController()
+	c.mintRecovery = onboarding.NewMintRecovery(logger, chain, wallets, s.vs)
+	appB := s.appFor(walletB, c)
+
+	failedMint := func(vin string, walletIndex int64) {
+		s.insertVin(&dbmodels.Vin{
+			Vin:                vin,
+			OnboardingStatus:   onboarding.OnboardingStatusMintFailure,
+			OwnerAddress:       null.StringFrom(walletA.Hex()),
+			DeviceDefinitionID: null.StringFrom(ownerTestDeviceDD),
+			WalletIndex:        null.Int64From(walletIndex),
+		})
+	}
+	// mintJobEnded records a failed mint job for the VIN that ended the given time ago.
+	mintJobEnded := func(vin string, ago time.Duration) {
+		job, err := s.river.Insert(s.ctx, onboarding.OnboardingArgs{VIN: vin, Owner: walletA}, nil)
+		s.Require().NoError(err)
+		_, err = s.pdb.DBS().Writer.ExecContext(s.ctx, `UPDATE river_job SET state = 'discarded', attempt = 1,
+			created_at = $1, attempted_at = $1, finalized_at = $1 WHERE id = $2`, time.Now().Add(-ago), job.Job.ID)
+		s.Require().NoError(err)
+	}
+
+	s.Run("within the cool-down of its last mint job, its index is held", func() {
+		failedMint("ABCDEFG1234567891", 7)
+		mintJobEnded("ABCDEFG1234567891", 10*time.Minute)
+
+		status, _ := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567891"))
+		s.Equal(fiber.StatusForbidden, status)
+		record := s.loadVin("ABCDEFG1234567891")
+		s.Equal(walletA.Hex(), record.OwnerAddress.String)
+		s.Equal(null.Int64From(7), record.WalletIndex)
+	})
+
+	s.Run("past the cool-down, with nothing minted, the index is let go", func() {
+		failedMint("ABCDEFG1234567892", 8)
+		mintJobEnded("ABCDEFG1234567892", 2*time.Hour)
+
+		status, body := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567892"))
+		s.Require().Equal(fiber.StatusOK, status, body)
+		record := s.loadVin("ABCDEFG1234567892")
+		s.Equal(walletB.Hex(), record.OwnerAddress.String)
+		s.Equal(onboarding.OnboardingStatusSubmitUnknown, record.OnboardingStatus)
+		s.False(record.WalletIndex.Valid, "B's mint gets an SD wallet index of its own")
+	})
+
+	s.Run("a failed mint that landed late is recorded, and the VIN isn't taken over", func() {
+		failedMint("ABCDEFG1234567893", 9)
+		// River cleaned its mint jobs up long ago.
+		sdAddress, err := wallets.GetAddress(9)
+		s.Require().NoError(err)
+		chain[sdAddress] = onboarding.ChainMint{VehicleTokenID: 109, SyntheticTokenID: 209}
+
+		status, _ := s.do(appB, "POST", "/vehicle/verify", verifyBody("ABCDEFG1234567893"))
+		s.Equal(fiber.StatusForbidden, status)
+		record := s.loadVin("ABCDEFG1234567893")
+		s.Equal(walletA.Hex(), record.OwnerAddress.String)
+		s.Equal(onboarding.OnboardingStatusMintSuccess, record.OnboardingStatus)
+		s.Equal(null.Int64From(109), record.VehicleTokenID)
+		s.Equal(null.Int64From(209), record.SyntheticTokenID)
+		s.Equal(null.Int64From(9), record.WalletIndex)
+	})
 }

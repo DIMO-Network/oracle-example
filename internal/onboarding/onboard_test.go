@@ -527,6 +527,38 @@ func TestMintKilledAfterSending(t *testing.T) {
 	}
 }
 
+// signHookWallets runs onSign as a mint's SD signs it: once the mint has its SD
+// wallet index, before it's marked sent.
+type signHookWallets struct {
+	service.SDWalletsAPI
+	onSign func()
+}
+
+func (w signHookWallets) SignTypedData(data signer.TypedData, index uint32) ([]byte, error) {
+	w.onSign()
+	return w.SDWalletsAPI.SignTypedData(data, index)
+}
+
+// TestMintRecoveryWithNoWalletIndex: a record marked sent with no SD wallet index
+// was left as it was, logged every recovery run, forever. A mint job saves the
+// index before it marks a mint sent, so no mint was sent with an address to look
+// up: the record is marked failed, and the VIN can be minted again.
+func TestMintRecoveryWithNoWalletIndex(t *testing.T) {
+	k := newMintTest(t)
+	recovery := k.recoveryOn(newFakeChain())
+
+	for i, status := range []int{OnboardingStatusMintPending, OnboardingStatusMintUnknown} {
+		args := k.insert(fmt.Sprintf("ABCDEFG1234500%03d", 701+i), null.Int64{})
+		record := k.record(args.VIN)
+		record.OnboardingStatus = status
+		k.restore(record)
+
+		require.NoError(t, recovery.Recover(k.ctx, riverJobs{}, record))
+		require.Equal(t, OnboardingStatusMintFailure, k.record(args.VIN).OnboardingStatus)
+	}
+	require.Contains(t, k.logs.String(), "saved no SD wallet index")
+}
+
 // TestMintLostReceiptRecovered: a mint whose receipt was lost is parked at
 // MintUnknown, and recovery records it once it's on chain.
 func TestMintLostReceiptRecovered(t *testing.T) {
@@ -697,6 +729,36 @@ func TestTakeoverCancelsAStartedMint(t *testing.T) {
 		require.Equal(t, OnboardingStatusSubmitUnknown, record.OnboardingStatus, "the new owner's onboarding is left as it is")
 		require.False(t, record.WalletIndex.Valid)
 		require.False(t, record.VehicleTokenID.Valid)
+	})
+
+	t.Run("a takeover that lets a failed mint's SD wallet index go, before the retry is sent", func(t *testing.T) {
+		k := k.in(t)
+		args := k.insert("ABCDEFG1234500603", null.Int64{})
+		record := k.record(args.VIN)
+		record.OnboardingStatus = OnboardingStatusMintFailure
+		record.WalletIndex = null.Int64From(9700)
+		k.restore(record)
+
+		// Wallet B takes the onboarding over once the retry has its SD wallet index.
+		chain := newFakeChain()
+		tr := &chainTransactor{chain: chain}
+		w := k.worker(tr, chain)
+		w.vendor = &fakeVendor{}
+		w.ws = signHookWallets{SDWalletsAPI: k.ws, onSign: func() {
+			claimed, err := vs.ClaimVin(k.ctx, k.record(args.VIN), walletB, OnboardingStatusSubmitUnknown)
+			require.NoError(t, err)
+			require.True(t, claimed)
+		}}
+
+		err := k.work(w, args)
+
+		var cancelled *river.JobCancelError
+		require.ErrorAs(t, err, &cancelled)
+		require.Empty(t, tr.sent, "nothing is minted")
+		record = k.record(args.VIN)
+		require.Equal(t, walletB.Hex(), record.OwnerAddress.String)
+		require.Equal(t, OnboardingStatusSubmitUnknown, record.OnboardingStatus)
+		require.False(t, record.WalletIndex.Valid)
 	})
 
 	t.Run("an SD wallet index isn't saved for another wallet's onboarding", func(t *testing.T) {

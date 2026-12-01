@@ -69,6 +69,9 @@ Each onboarding is bound to the DIMO wallet that verified the VIN (`vins.owner_a
 the VIN, only that wallet may get mint data or submit the mint (others get a 403); once a vehicle is minted, only its
 owner on chain may mint an SD for it, disconnect it or delete it. Another wallet can take a VIN's onboarding over by
 verifying it, but only while nothing is minted or minting for it, and the vendor's `Validate` then runs for that wallet.
+A failed mint holds the VIN's SD wallet index, so that a retry sends the same SD address and can't mint the VIN twice;
+an hour after the VIN's last mint job, if the chain has nothing minted with that index, another wallet can take the VIN
+over too, and the index is let go.
 
 ### vendor.go file
 

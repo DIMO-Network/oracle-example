@@ -62,19 +62,27 @@ func onboardingOwnerError(c *fiber.Ctx, err error) error {
 }
 
 // canTakeOver reports whether another wallet may take the record's onboarding
-// over, and verify the VIN for itself: nothing is minted for the VIN, no SD wallet
-// index is held for a mint that may yet land, and no verify or mint job for it is
-// queued or working.
+// over, and verify the VIN for itself: nothing is minted for the VIN, no verify or
+// mint job for it is queued or working, and no SD wallet index is held for a mint
+// that may yet land. A failed mint's index is let go once the VIN's last mint job
+// is past its cool-down and the chain has nothing minted with the index.
 func (v *VehicleController) canTakeOver(ctx context.Context, record *dbmodels.Vin) (bool, error) {
 	// Without a River client it can't rule out a job working on the record.
-	if record.VehicleTokenID.Valid || record.WalletIndex.Valid || v.riverClient == nil {
+	if record.VehicleTokenID.Valid || v.riverClient == nil {
 		return false, nil
 	}
 	live, err := onboarding.HasLiveJob(ctx, v.riverClient, record.Vin)
-	if err != nil {
+	if err != nil || live {
 		return false, err
 	}
-	return !live, nil
+	if !record.WalletIndex.Valid {
+		return true, nil
+	}
+	// Without a chain connection it can't tell whether the index's mint landed.
+	if v.mintRecovery == nil {
+		return false, nil
+	}
+	return v.mintRecovery.ReleasableWalletIndex(ctx, v.riverClient, record)
 }
 
 // vehicleBurned reports whether the record's minted vehicle was burned since its

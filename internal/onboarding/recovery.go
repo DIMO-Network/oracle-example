@@ -204,6 +204,12 @@ func RecordChainMint(ctx context.Context, lookup MintLookup, record *dbmodels.Vi
 	return true, nil
 }
 
+// WalletIndexCoolDown is how long after a VIN's last mint job the SD wallet index
+// of its failed mint is held. It's longer than mintJobDeadAfter, so no job that
+// could still send a mint with the index is left, and a mint one sent has long
+// landed or been dropped.
+const WalletIndexCoolDown = time.Hour
+
 // MintRecovery settles the records of mint jobs that died: a killed pod leaves its
 // record in flight, which is never submitted again, and River's rescuer discards
 // the job without a word.
@@ -260,8 +266,12 @@ func (r *MintRecovery) Recover(ctx context.Context, jobs JobLister, record *dbmo
 		how = "sent its mint but lost the receipt"
 	}
 	if !record.WalletIndex.Valid {
-		logger.Error().Msgf("Mint job %s, with no SD wallet index saved to look the mint up by. Left the record as is.", how)
-		return nil
+		// A mint job saves the SD wallet index with MintPending, before it sends, and
+		// with MintUnknown, so a record marked sent without one had no mint sent with
+		// an SD address it can be looked up by. Left as is, it would never move on.
+		logger.Error().Msgf("Mint job %s, but saved no SD wallet index, so no mint was sent with a known SD address. Marked the mint failed, so the VIN can be minted again.", how)
+		record.OnboardingStatus = OnboardingStatusMintFailure
+		return r.save(ctx, logger, record, status)
 	}
 
 	sdAddress, err := r.wallets.GetAddress(uint32(record.WalletIndex.Int64))
@@ -282,6 +292,42 @@ func (r *MintRecovery) Recover(ctx context.Context, jobs JobLister, record *dbmo
 		record.OnboardingStatus = OnboardingStatusMintFailure
 	}
 	return r.save(ctx, logger, record, status)
+}
+
+// ReleasableWalletIndex reports whether the SD wallet index the record holds for a
+// failed mint may be let go, for another wallet to take the VIN's onboarding
+// over. A failed mint keeps its index, so a retry sends the same SD address and
+// the registry lets at most one of the two mints land. Once no mint job for the
+// VIN ran within WalletIndexCoolDown, and the chain has no SD with the index's
+// address, no mint sent with it is going to land. If the chain has one, the mint
+// landed after its job gave up on it: it's recorded on the record, and the index
+// isn't let go.
+func (r *MintRecovery) ReleasableWalletIndex(ctx context.Context, jobs JobLister, record *dbmodels.Vin) (bool, error) {
+	if !record.WalletIndex.Valid || record.VehicleTokenID.Valid || isMintInFlight(record.OnboardingStatus) {
+		return false, nil
+	}
+	recent, err := hasMintJobWithin(ctx, jobs, record.Vin, WalletIndexCoolDown)
+	if err != nil || recent {
+		return false, err
+	}
+
+	sdAddress, err := r.wallets.GetAddress(uint32(record.WalletIndex.Int64))
+	if err != nil {
+		return false, fmt.Errorf("failed to get the SD address of wallet index %d: %w", record.WalletIndex.Int64, err)
+	}
+	status := record.OnboardingStatus
+	minted, err := RecordChainMint(ctx, r.lookup, record, sdAddress)
+	if err != nil {
+		return false, err
+	}
+	if !minted {
+		return true, nil
+	}
+	logger := r.logger.With().Str(logfields.VIN, record.Vin).Int("onboardingStatus", status).
+		Int64("walletIndex", record.WalletIndex.Int64).Str("sdAddress", sdAddress.Hex()).Logger()
+	logger.Error().Int64(logfields.VehicleTokenID, record.VehicleTokenID.Int64).Int64("syntheticDeviceTokenId", record.SyntheticTokenID.Int64).
+		Msg("A failed mint of the VIN landed after its job gave up on it. Recorded the minted vehicle and SD.")
+	return false, r.save(ctx, logger, record, status)
 }
 
 // save saves the recovered record unless a job moved it on since it was read.
