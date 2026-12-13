@@ -2,7 +2,7 @@ replicaCount: 1
 image:
   repository: dimozone/oracle-example
   pullPolicy: IfNotPresent
-  tag: e1bb828
+  tag: 64c23db
 imagePullSecrets: []
 nameOverride: ''
 fullnameOverride: ''
@@ -89,17 +89,16 @@ readinessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
   successThreshold: 1
-# Public entry on the shared Gateway (templates/httproute.yaml).
 route:
   enabled: true
   hostnames:
-  - your-url-replace_me
+    - your-url-replace_me
   paths:
-  - path: /
-    type: PathPrefix
+    - path: /
+      type: PathPrefix
   cors:
     allowOrigins:
-    - https://fleet-onboard.dimo.org
+      - https://fleet-onboard.dimo.org
     allowCredentials: true
 resources:
   limits:
