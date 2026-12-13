@@ -89,21 +89,18 @@ readinessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
   successThreshold: 1
-ingress:
+# Public entry on the shared Gateway (templates/httproute.yaml).
+route:
   enabled: true
-  className: nginx
-  annotations:
-    nginx.ingress.kubernetes.io/auth-tls-secret: ingress/cf-origin-ca
-    nginx.ingress.kubernetes.io/auth-tls-verify-client: 'on'
-    nginx.ingress.kubernetes.io/enable-cors: 'true'
-    nginx.ingress.kubernetes.io/cors-allow-origin: https://fleet-onboard.dimo.org
-    external-dns.alpha.kubernetes.io/hostname: your-url-replace_me
-  hosts:
-    - host: your-url-replace_me
-      paths:
-        - path: /
-          pathType: ImplementationSpecific
-  tls: []
+  hostnames:
+  - your-url-replace_me
+  paths:
+  - path: /
+    type: PathPrefix
+  cors:
+    allowOrigins:
+    - https://fleet-onboard.dimo.org
+    allowCredentials: true
 resources:
   limits:
     cpu: 1
