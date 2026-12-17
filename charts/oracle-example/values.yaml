@@ -2,7 +2,7 @@ replicaCount: 1
 image:
   repository: dimozone/oracle-example
   pullPolicy: IfNotPresent
-  tag: 64c23db
+  tag: b39a2f9
 imagePullSecrets: []
 nameOverride: ''
 fullnameOverride: ''
